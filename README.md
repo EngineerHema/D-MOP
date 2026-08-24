@@ -1,8 +1,8 @@
-\# D-MOP
+# D-MOP
 
 
 
-\## Diffusion-based Malware Opcode Purification
+## Diffusion-based Malware Opcode Purification
 
 
 
@@ -14,11 +14,11 @@ The project investigates the robustness of opcode-based malware classification s
 
 
 
-\---
+---
 
 
 
-\## Overview
+## Overview
 
 
 
@@ -34,97 +34,97 @@ The project focuses on:
 
 
 
-\- Malware opcode analysis
+- Malware opcode analysis
 
-\- Opcode-based malware classification
+- Opcode-based malware classification
 
-\- Opcode perturbation
+- Opcode perturbation
 
-\- Adaptive attack evaluation
+- Adaptive attack evaluation
 
-\- VAE-based representation learning
+- VAE-based representation learning
 
-\- Diffusion-based purification
+- Diffusion-based purification
 
-\- Purification of perturbed malware representations
+- Purification of perturbed malware representations
 
-\- Robust malware detection
-
-
-
-\---
+- Robust malware detection
 
 
 
-\## D-MOP Pipeline
+---
+
+
+
+## D-MOP Pipeline
 
 
 
 ```text
 
-&#x20;                        Malware Samples
+                        Malware Samples
 
-&#x20;                              |
+                              |
 
-&#x20;                              v
+                              v
 
-&#x20;                       Opcode Extraction
+                       Opcode Extraction
 
-&#x20;                              |
+                              |
 
-&#x20;                              v
+                              v
 
-&#x20;                     Opcode Representation
+                     Opcode Representation
 
-&#x20;                              |
+                              |
 
-&#x20;                   +----------+----------+
+                   +----------+----------+
 
-&#x20;                   |                     |
+                   |                     |
 
-&#x20;                   |                     |
+                   |                     |
 
-&#x20;                   v                     v
+                   v                     v
 
-&#x20;            Baseline Path         Perturbation / Attack
+            Baseline Path         Perturbation / Attack
 
-&#x20;                   |                     |
+                   |                     |
 
-&#x20;                   |                     v
+                   |                     v
 
-&#x20;                   |              Perturbed Opcode
+                   |              Perturbed Opcode
 
-&#x20;                   |              Representation
+                   |              Representation
 
-&#x20;                   |                     |
+                   |                     |
 
-&#x20;                   |                     v
+                   |                     v
 
-&#x20;                   |             VAE / Diffusion
+                   |             VAE / Diffusion
 
-&#x20;                   |                Purifier
+                   |                Purifier
 
-&#x20;                   |                     |
+                   |                     |
 
-&#x20;                   |                     v
+                   |                     v
 
-&#x20;                   |              Purified Opcode
+                   |              Purified Opcode
 
-&#x20;                   |              Representation
+                   |              Representation
 
-&#x20;                   |                     |
+                   |                     |
 
-&#x20;                   +----------+----------+
+                   +----------+----------+
 
-&#x20;                              |
+                              |
 
-&#x20;                              v
+                              v
 
-&#x20;                     Malware Classifier
+                     Malware Classifier
 
-&#x20;                              |
+                              |
 
-&#x20;                              v
+                              v
 
-&#x20;                          Evaluation
+                          Evaluation
 
