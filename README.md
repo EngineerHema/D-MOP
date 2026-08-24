@@ -6,7 +6,7 @@
 
 
 
-D-MOP is a research project focused on \*\*malware opcode analysis and purification of perturbated malware using Variational Autoencoders (VAEs) and diffusion models under adaptive attacks\*\*.
+D-MOP is a research project focused on **malware opcode analysis and purification of perturbated malware using Variational Autoencoders (VAEs) and diffusion models under adaptive attacks**.
 
 
 
