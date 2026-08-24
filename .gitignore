@@ -1,0 +1,61 @@
+# Python virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Logs
+*.log
+logs/
+log/
+
+# Generated artifacts
+artifacts/
+artifact/
+outputs/
+output/
+
+# Model checkpoints / generated models
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.h5
+*.keras
+
+# Datasets
+datasets/
+dataset/
+data/
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+
+# IDEs
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Python packaging
+*.egg-info/
+dist/
+build/
+
+# Environment/config secrets
+.env
+.env.*
+!.env.example
