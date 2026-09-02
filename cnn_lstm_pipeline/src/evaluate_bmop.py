@@ -46,17 +46,17 @@ MALICIOUS_OPS_PATH = os.path.join(ROOT_DIR, "op_importance", "malicious_ops.json
 BENIGN_OPS_PATH = os.path.join(ROOT_DIR, "op_importance", "benign_ops.json")
 
 # --- Data paths -------------------------------------------------------
-MANIFEST_PATH = r"D:\Knights\test\manifest.jsonl"
-SAMPLES_DIR   = r"D:\Knights\test\normal_test"
-OUTPUT_DIR    = r"D:\Knights\test\BMOP_test2"
+MANIFEST_PATH = r"D:\Knights\data\train_manifest.jsonl"
+SAMPLES_DIR   = r"D:\Knights\data\opcode_representation"
+OUTPUT_DIR    = r"D:\Knights\data\normal_train_val"
 
 THRESHOLD = 0.5
 
 # Round-budget – deliberately aggressive so the report shows the true
 # breaking point of the classifier rather than an artificially limited attack.
-MAX_ROUNDS        = 100
-SUBS_PER_ROUND    = 50          # keep moderate – we rely more on injection now
-INJECT_PER_ROUND  = 100         # ← heavy benign injection
+MAX_ROUNDS        = 50
+SUBS_PER_ROUND    = 20
+INJECT_PER_ROUND  = 60
 
 # ---------------------------------------------------------------------
 # BMOP equivalence table

@@ -1,0 +1,66 @@
+# =============================================================================
+# Inference Pipeline (Stage 5) -- Config
+# Chains: opcode sequence -> perturb -> classify (no purification, baseline)
+#         -> VAE encode -> [optional diffusion] purify -> VAE decode
+#         -> classify again -> YOUR frozen classifier.
+# All three models are trained separately (see classifier_config.yaml,
+# vae_config.yaml, diffusion_config.yaml) and only composed here.
+# =============================================================================
+
+data:
+  manifest_paths:
+    - ../../test/manifest.jsonl     # held-out set, not used in any training split
+  # Clean/unperturbed opcode files (ground-truth sequences).
+  clean_opcode_dir: ../../test/normal_test
+  # Pre-generated perturbed opcode files -- SAME filenames/sha256 as
+  # clean_opcode_dir, but already adversarially modified. inference.py builds
+  # two separate datasets (one per dir, same manifest) and pairs them up by
+  # sha256, instead of calling perturb_sequence() on the fly.
+  perturbed_opcode_dir: ../../test/BMOP_test2
+  vocab_path: ./artifacts/opcode_vocab.json
+  max_seq_len: 1000
+  min_seq_len: 3
+  # NOTE: inference.py forces train_split=0.0 / val_split=0.0 / test_split=1.0
+  # / split_seed=0 in code before calling build_datasets(), regardless of
+  # what's set here, so 100% of the manifest above always ends up in the
+  # test set. These keys are only listed for documentation -- you don't
+  # need to set them.
+
+classifier:
+  source_dir: D:/Knights/D-MOP/cnn_lstm_pipeline/src
+  config_path: ./configs/classifier_config.yaml   # your existing config, unmodified
+  model_class: classifier_model.CNNLSTMClassifier
+  checkpoint_path: ./checkpoints/classifier/best.pt
+
+vae:
+  config_path: ./configs/vae_config.yaml
+  checkpoint_path: ./checkpoints/vae_best.pt
+
+diffusion:
+  config_path: ./configs/diffusion_config.yaml
+  checkpoint_path: ./checkpoints/diffusion_best.pt
+  purify_steps: 40          # overrides diffusion_config.yaml's default if set
+
+# Which purification technique produces `pred_purified`, always compared
+# against `pred_perturbed` (no purification) in the results/summary.
+#   vae_only      -> VAE encode/decode only, diffusion checkpoint not loaded
+#   vae_diffusion -> VAE encode -> diffusion purify -> VAE decode (full pipeline)
+purification:
+  method: vae_diffusion     # vae_only | vae_diffusion
+                             # override per-run with --purification-method
+
+perturbation:
+  # Only used as a FALLBACK if data.perturbed_opcode_dir is not set -- i.e.
+  # if you don't have pre-generated perturbed files, inference.py will
+  # perturb_sequence() the clean samples on the fly using this config.
+  # Since data.perturbed_opcode_dir is set above, this section is ignored.
+  method: random_swap        # random_swap | none  (swap in a real adversarial method here)
+  n_swaps: 5
+  seed: 123
+
+output:
+  results_path: ./logs/inference_results.jsonl
+  save_purified_opcode_records: true
+  purified_records_dir: ./logs/purified_opcode_json
+
+device: cuda                # cuda | cpu | auto

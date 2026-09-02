@@ -1,0 +1,60 @@
+# =============================================================================
+# CNN-LSTM Malware Opcode Classifier -- Config
+# Change hyperparameters here; nothing else in the pipeline needs to be touched.
+# =============================================================================
+
+data:
+  # One or more manifest .jsonl files, each line: {"sha256": ..., "label": "benign"/"malicious", ...}
+  manifest_paths:
+    - ../../data/train_manifest.jsonl
+  # Corresponding opcode-json directories (opcode JSON files named <sha256>.json)
+  # Must be same order/length as manifest_paths, OR a single shared dir for all.
+  opcode_dirs:
+    - ../../data/opcode_representation
+
+  vocab_path: ./artifacts/opcode_vocab.json
+  max_seq_len: 1000       # opcode sequences truncated/padded to this length
+  min_seq_len: 3          # samples with fewer opcodes than this are dropped
+
+  train_split: 0.8
+  val_split: 0.1
+  test_split: 0.1
+  split_seed: 42
+
+model:
+  embedding_dim: 128
+  cnn_channels: [128, 128, 128]     # one entry per parallel conv branch
+  cnn_kernel_sizes: [3, 5, 7]       # must match length of cnn_channels
+  cnn_dropout: 0.3
+
+  lstm_hidden_size: 128
+  lstm_num_layers: 2
+  lstm_bidirectional: true
+  lstm_dropout: 0.3
+
+  fc_hidden_size: 64
+  num_classes: 2                    # benign / malicious
+  final_dropout: 0.5
+
+training:
+  batch_size: 64
+  num_epochs: 50
+  learning_rate: 0.001
+  weight_decay: 0.00001
+  optimizer: adam                   # adam | adamw | sgd
+  lr_scheduler: reduce_on_plateau   # reduce_on_plateau | cosine | none
+  lr_patience: 3
+  lr_factor: 0.5
+  early_stopping_patience: 8
+  early_stopping_metric: val_f1     # val_loss | val_f1 | val_auc
+  grad_clip_norm: 5.0
+  class_weighted_loss: true         # auto-weight loss by inverse class frequency
+  device: cuda                      # cuda | cpu | auto
+  seed: 42
+  num_workers: 2
+  checkpoint_dir: ./checkpoints
+  log_dir: ./logs
+
+logging:
+  log_every_n_steps: 50
+  save_every_n_epochs: 5            # periodic checkpoint, independent of "best" checkpoint

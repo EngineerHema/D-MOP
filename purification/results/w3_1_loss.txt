@@ -1,0 +1,18 @@
+
+=== epoch 60 ===
+  train_loss              : 2.5221
+  train_token_acc         : 0.3461
+  val_loss                : 2.3192
+  val_token_acc           : 0.3474
+  train_cls_loss          : 0.0762
+  train_cls_acc_on_purified: 0.9624
+
+[saved] ./checkpoints\vae_epoch60.pt | epoch=60
+
+
+=== vae training complete ===
+  best_val_token_acc      : 0.3475
+  final_test_loss         : 2.3282
+  final_test_token_acc    : 0.3470
+
+(venv) PS D:\Knights\D-MOP\purification> 

@@ -1,0 +1,21 @@
+=== epoch 4 ===
+  train_loss              : 5.8631
+  train_token_acc         : 0.3176
+  train_tok_acc_benign    : 0.3420
+  train_tok_acc_malicious : 0.2906
+  val_loss                : 2.6224
+  val_token_acc           : 0.3234
+  train_cls_loss          : 0.3099
+  train_cls_acc_overall   : 0.8380
+  train_cls_acc_benign    : 0.9491
+  train_cls_acc_malicious : 0.7270
+  train_hard_cls_acc_benign: 0.3598
+  train_hard_cls_acc_malicious: 0.9043
+  val_hard_cls_acc_benign : 0.2449
+  val_hard_cls_acc_malicious: 0.9533
+
+  [per-class] tok_acc       B=0.3420  M=0.2906
+  [soft]      cls_acc_on_recon  B=0.9491  M=0.7270
+  [hard-train]cls_acc_on_recon  B=0.3598  M=0.9043
+  [hard-val]  cls_acc_on_recon  B=0.2449  M=0.9533
+  [gumbel]    tau=0.9117  hard=False

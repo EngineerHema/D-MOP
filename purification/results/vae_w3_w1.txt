@@ -1,0 +1,63 @@
+(venv) PS D:\Knights\D-MOP\purification> python inference.py --config configs/inference_config.yaml --purification-method vae_only
+[inference] purification method = vae_only
+[data] ../../test/manifest.jsonl: 19321 manifest entries, reading opcode files...
+[data] loading manifest.jsonl: 100%|█████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 19321/19321 [01:54<00:00, 169.02it/s]
+[data] loaded 19321 samples (skipped: 0 missing opcode file, 0 too short, 0 bad label)
+[data] split sizes: train=0 val=0 test=19321
+[data] ../../test/manifest.jsonl: 19321 manifest entries, reading opcode files...
+[data] loading manifest.jsonl: 100%|█████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 19321/19321 [02:04<00:00, 155.57it/s]
+[data] loaded 19321 samples (skipped: 0 missing opcode file, 0 too short, 0 bad label)
+[data] split sizes: train=0 val=0 test=19321
+[inference] paired 19321 samples by sha256 (clean=19321, perturbed=19321, missing_in_perturbed_dir=0, label_mismatches=0)
+[loaded] ./checkpoints/classifier/best.pt
+[loaded] ./checkpoints/vae_best.pt
+[inference]: 100%|████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 19321/19321 [25:57<00:00, 12.41it/s]
+
+=== inference summary - MALICIOUS ONLY (purification=vae_only) ===
+  n_samples               : 11062
+  purification_method     : vae_only
+  detection_rate_clean    : 0.9631
+  detection_rate_perturbed_no_purification: 0.1690
+  detection_rate_after_purification: 0.8413
+  detection_rate_delta_purified_minus_perturbed: 0.6723
+  avg_confidence_clean    : 0.9898
+  avg_confidence_perturbed: 0.8160
+  avg_confidence_purified : 0.9591
+  n_flipped_by_purification: 7753
+  n_recovered_benign_to_malicious: 7595
+  n_broken_malicious_to_benign: 158
+
+
+=== inference summary - BENIGN ONLY (purification=vae_only) ===
+  n_samples               : 8259
+  purification_method     : vae_only
+  false_positive_rate_clean: 0.0346
+  false_positive_rate_perturbed_no_purification: 0.0236
+  false_positive_rate_after_purification: 0.8694
+  false_positive_rate_delta_purified_minus_perturbed: 0.8457
+  avg_confidence_clean    : 0.9871
+  avg_confidence_perturbed: 0.9874
+  avg_confidence_purified : 0.9464
+  n_flipped_by_purification: 7009
+  n_new_false_positives_from_purification: 6997
+  n_false_positives_fixed_by_purification: 12
+
+
+=== inference summary - OVERALL, both classes (purification=vae_only) ===
+  n_samples               : 19321
+  n_malicious             : 11062
+  n_benign                : 8259
+  purification_method     : vae_only
+  accuracy_clean          : 0.9641
+  accuracy_perturbed_no_purification: 0.5141
+  accuracy_after_purification: 0.5375
+  accuracy_delta_purified_minus_perturbed: 0.0234
+  avg_confidence_clean    : 0.9886
+  avg_confidence_perturbed: 0.8893
+  avg_confidence_purified : 0.9537
+  n_flipped_by_purification: 14762
+  n_flipped_to_malicious  : 14592
+  n_flipped_to_benign     : 170
+  results_path            : ./logs/inference_results.jsonl
+
+(venv) PS D:\Knights\D-MOP\purification> 

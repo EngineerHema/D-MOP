@@ -1,0 +1,457 @@
+"""
+Inference pipeline: real opcode sequence -> perturb -> classify (no purification)
+                     -> purify (VAE only, or VAE + diffusion) -> classify again.
+
+Driven entirely by configs/inference_config.yaml.
+
+Every run ALWAYS reports three classifications per sample so you can see the
+purification's effect directly:
+    - pred_clean       : classifier on the original, unperturbed sequence.
+    - pred_perturbed   : classifier on the perturbed sequence, BEFORE any
+                          purification. This is the "no purification" baseline.
+    - pred_purified    : classifier on the sequence AFTER purification, using
+                          whichever method is selected (see below).
+
+Which purification technique produces pred_purified is controlled by
+cfg.purification.method, one of:
+    - "vae_only"       : encode -> decode through the VAE, skip the diffusion
+                         purifier entirely. Tells you whether the VAE's
+                         encode/decode bottleneck alone removes the perturbation.
+    - "vae_diffusion"  : encode -> diffusion purify in latent space -> decode.
+                         The full pipeline as originally written.
+
+The summary at the end always reports the perturbed-vs-purified difference
+(detection rate delta, and per-sample flip counts) regardless of which
+purification method was used, so you can directly compare "no purification"
+against whichever purification method you chose.
+
+Every sample -- malicious AND benign -- goes through the same clean ->
+perturbed -> purified pipeline. Three summaries are printed at the end:
+    - MALICIOUS ONLY : detection-rate framing (higher = better).
+    - BENIGN ONLY    : false-positive-rate framing (lower = better) -- this
+                        is what tells you whether purification is hurting
+                        benign samples (e.g. flipping them to "malicious").
+    - OVERALL        : both classes combined, accuracy framing.
+Each includes rates, average predicted-class confidence, and raw sample/flip
+counts. results_path now contains a record for every sample (both classes),
+not just malicious ones.
+
+IMPORTANT: classifier.model_class in the config must point to your actual
+classifier model class (e.g. "classifier_model.CNNLSTMClassifier") so the
+architecture matches classifier_checkpoint's state_dict exactly. This file
+does NOT reimplement your classifier -- it imports it dynamically.
+
+Usage:
+    python inference.py --config configs/inference_config.yaml
+    python inference.py --config configs/inference_config.yaml --purification-method vae_only
+    python inference.py --config configs/inference_config.yaml --purification-method vae_diffusion
+"""
+
+import argparse
+import copy
+import importlib
+import json
+import os
+import random
+import sys
+
+import torch
+from tqdm import tqdm
+
+from config_loader import load_config, resolve_device
+from data import build_datasets, perturb_sequence, Vocab
+from models import VAE, DiffusionPurifier
+from utils import print_metrics
+
+LABELS = {0: "benign", 1: "malicious"}
+VALID_METHODS = ("vae_only", "vae_diffusion")
+
+
+def load_model_weights(model, path, device):
+    """Load just the model weights from a training checkpoint, for eval-only
+    use. utils.load_checkpoint() can't be reused here: its signature is
+    (model, optimizer, path, device) and it unconditionally calls
+    optimizer.load_state_dict(...), which inference.py has no optimizer to
+    give it (and shouldn't fake, since that would silently skip a real
+    error if the checkpoint's optimizer_state_dict were ever missing during
+    actual training use). This reads the same checkpoint file and pulls out
+    only "model_state_dict"; the checkpoint's optimizer/epoch/metrics data
+    is loaded by torch.load but simply not used."""
+    checkpoint = torch.load(path, map_location=device)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    print(f"[loaded] {path}")
+    return model
+
+
+def import_class(dotted_path):
+    module_path, class_name = dotted_path.rsplit(".", 1)
+    module = importlib.import_module(module_path)
+    return getattr(module, class_name)
+
+
+def add_source_dir_to_path(source_dir):
+    """Put the training project's root on sys.path so classifier_model.py and
+    its sibling config.py can be imported directly from where they live,
+    instead of being copied next to inference.py."""
+    source_dir = os.path.abspath(os.path.expanduser(source_dir))
+    if not os.path.isdir(source_dir):
+        raise FileNotFoundError(
+            f"classifier.source_dir={source_dir!r} does not exist -- point it "
+            "at the folder that contains classifier_model.py and config.py"
+        )
+    if source_dir not in sys.path:
+        sys.path.insert(0, source_dir)
+
+
+def build_classifier(cfg, vocab, device):
+    # cfg.classifier.source_dir (optional): path to the training project
+    # folder containing classifier_model.py + config.py. When set, that
+    # folder is added to sys.path so both modules import straight from
+    # there -- no need to copy classifier_model.py/config.py into this
+    # project. If unset, falls back to whatever's already importable
+    # (e.g. files copied alongside inference.py, as before).
+    source_dir = cfg.classifier.get("source_dir") if hasattr(cfg.classifier, "get") \
+        else getattr(cfg.classifier, "source_dir", None)
+    if source_dir:
+        add_source_dir_to_path(source_dir)
+
+    cls_cfg = load_config(cfg.classifier.config_path)
+    ClassifierClass = import_class(cfg.classifier.model_class)
+
+    # classifier_model.CNNLSTMClassifier.__init__ takes a single ModelConfig
+    # object (from the same `config.py` your training code imports it from --
+    # that module must be importable alongside classifier_model.py, which is
+    # what cfg.classifier.source_dir above takes care of). It reads
+    # cfg.vocab_size off that object itself (not passed separately), and
+    # hardcodes padding_idx=0 internally, so pad_id is not passed at all.
+    from config import ModelConfig
+
+    model_section = cls_cfg.model
+    model_kwargs = dict(model_section.items()) if hasattr(model_section, "items") else dict(model_section)
+    model_kwargs["vocab_size"] = vocab.size
+    model_cfg = ModelConfig(**model_kwargs)
+
+    if vocab.pad_id != 0:
+        raise ValueError(
+            f"vocab.pad_id={vocab.pad_id}, but CNNLSTMClassifier hardcodes "
+            "padding_idx=0 internally -- your pad token must be id 0 or the "
+            "embedding lookup for padding will silently be wrong."
+        )
+
+    model = ClassifierClass(model_cfg).to(device)
+    load_model_weights(model, cfg.classifier.checkpoint_path, device)
+    model.eval()
+    return model
+
+
+def classify(classifier, token_ids):
+    with torch.no_grad():
+        logits = classifier(token_ids)
+        probs = torch.softmax(logits, dim=1)
+        pred = logits.argmax(dim=1)
+    return pred, probs
+
+
+def resolve_purification_method(cfg, cli_override):
+    """CLI flag wins if given; otherwise cfg.purification.method; otherwise
+    fall back to the historical default (full vae_diffusion pipeline)."""
+    method = cli_override or cfg.get("purification", {}).get("method", "vae_diffusion")
+    if method not in VALID_METHODS:
+        raise ValueError(f"purification method must be one of {VALID_METHODS}, got {method!r}")
+    return method
+
+
+def run_purification(method, vae, diffusion, perturbed_ids, purify_steps):
+    """Always purifies (there is no 'skip' option here -- pred_perturbed
+    already covers the no-purification case). Returns purified token ids."""
+    with torch.no_grad():
+        mu, logvar = vae.encoder(perturbed_ids)
+        z = vae.reparameterize(mu, logvar)
+
+        if method == "vae_diffusion":
+            z = diffusion.purify(z, n_steps=purify_steps)
+        # method == "vae_only" -> skip diffusion, decode straight from z
+
+        recon_logits = vae.decoder(z)
+        purified_ids = recon_logits.argmax(dim=-1)
+
+    return purified_ids
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="configs/inference_config.yaml")
+    parser.add_argument(
+        "--purification-method",
+        choices=VALID_METHODS,
+        default=None,
+        help="Override cfg.purification.method: 'vae_only' (VAE encode/decode, "
+             "no diffusion) or 'vae_diffusion' (full pipeline). Every run always "
+             "reports clean / perturbed(no purification) / purified so the two "
+             "are directly comparable. Defaults to config value, or "
+             "'vae_diffusion' if unset.",
+    )
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    device = resolve_device(cfg.device)
+
+    method = resolve_purification_method(cfg, args.purification_method)
+    print(f"[inference] purification method = {method}")
+
+    vocab = Vocab(cfg.data.vocab_path)
+
+    # Inference never trains/validates -- use 100% of the provided manifest(s)
+    # as the evaluation set, regardless of what train_split/val_split/test_split
+    # (if any) are set to in the config. We force this here rather than relying
+    # on split_samples()'s exact ratio semantics, since we can't verify those
+    # from inference.py alone.
+    def force_test_split(data_cfg):
+        for key, value in (
+            ("train_split", 0.0),
+            ("val_split", 0.0),
+            ("test_split", 1.0),
+            ("split_seed", 0),
+        ):
+            try:
+                data_cfg[key] = value
+            except TypeError:
+                setattr(data_cfg, key, value)
+        return data_cfg
+
+    perturbed_opcode_dir = cfg.data.get("perturbed_opcode_dir")
+    clean_opcode_dir = cfg.data.get("clean_opcode_dir") or (cfg.data.opcode_dirs[0]
+        if cfg.data.get("opcode_dirs") else None)
+
+    # --- clean samples (always loaded from clean_opcode_dir) ---
+    clean_data_cfg = copy.deepcopy(cfg.data)
+    clean_data_cfg["opcode_dirs"] = [clean_opcode_dir]
+    clean_data_cfg = force_test_split(clean_data_cfg)
+    clean_datasets, _ = build_datasets(clean_data_cfg)
+    clean_samples = clean_datasets["test"].samples  # (mnemonics, label, sha256)
+
+    use_pregenerated_perturbed = bool(perturbed_opcode_dir)
+
+    if use_pregenerated_perturbed:
+        # --- perturbed samples come from real, pre-generated files, NOT
+        # perturb_sequence(). Same manifest, different directory. We pair
+        # clean <-> perturbed by sha256 rather than assuming row order or
+        # sample-count parity between the two directories. ---
+        perturbed_data_cfg = copy.deepcopy(cfg.data)
+        perturbed_data_cfg["opcode_dirs"] = [perturbed_opcode_dir]
+        perturbed_data_cfg = force_test_split(perturbed_data_cfg)
+        perturbed_datasets, _ = build_datasets(perturbed_data_cfg)
+        perturbed_samples = perturbed_datasets["test"].samples
+
+        perturbed_by_sha = {sha: (mnemonics, label) for mnemonics, label, sha in perturbed_samples}
+
+        paired_samples = []  # (clean_mnemonics, perturbed_mnemonics, label, sha256)
+        missing = 0
+        label_mismatch = 0
+        for mnemonics, label, sha256 in clean_samples:
+            match = perturbed_by_sha.get(sha256)
+            if match is None:
+                missing += 1
+                continue
+            perturbed_mnemonics, perturbed_label = match
+            if perturbed_label != label:
+                label_mismatch += 1
+                continue
+            paired_samples.append((mnemonics, perturbed_mnemonics, label, sha256))
+
+        print(
+            f"[inference] paired {len(paired_samples)} samples by sha256 "
+            f"(clean={len(clean_samples)}, perturbed={len(perturbed_samples)}, "
+            f"missing_in_perturbed_dir={missing}, label_mismatches={label_mismatch})"
+        )
+        test_samples = paired_samples
+    else:
+        # Fallback: no perturbed_opcode_dir set -> perturb on the fly as before.
+        test_samples = [(mnemonics, None, label, sha256) for mnemonics, label, sha256 in clean_samples]
+
+    classifier = build_classifier(cfg, vocab, device)
+
+    # VAE is always needed (both methods use it); diffusion only for vae_diffusion.
+    vae_cfg = load_config(cfg.vae.config_path)
+    vae = VAE(vocab.size, vocab.pad_id, vae_cfg).to(device)
+    load_model_weights(vae, cfg.vae.checkpoint_path, device)
+    vae.eval()
+
+    diffusion = None
+    purify_steps = None
+    if method == "vae_diffusion":
+        diff_cfg = load_config(cfg.diffusion.config_path)
+        diffusion = DiffusionPurifier(diff_cfg).to(device)
+        load_model_weights(diffusion, cfg.diffusion.checkpoint_path, device)
+        diffusion.eval()
+        purify_steps = cfg.diffusion.get("purify_steps") or diff_cfg.purification.purify_steps
+
+    rng = random.Random(cfg.perturbation.seed)
+
+    os.makedirs(os.path.dirname(cfg.output.results_path), exist_ok=True)
+    if cfg.output.save_purified_opcode_records:
+        os.makedirs(cfg.output.purified_records_dir, exist_ok=True)
+
+    # Run every sample -- malicious AND benign -- through clean/perturbed/
+    # purified classification. Benign samples are included so we can see
+    # whether purification introduces new false positives (flips a benign
+    # sample to "malicious") or otherwise degrades benign accuracy, not just
+    # whether it helps recover malicious detection.
+    samples_to_process = test_samples  # (clean_mn, perturbed_mn, label, sha256)
+    results = []
+
+    with open(cfg.output.results_path, "w") as out_f:
+        for mnemonics, perturbed_mnemonics, label, sha256 in tqdm(samples_to_process, desc="[inference]"):
+            clean_ids = torch.tensor([vocab.encode(mnemonics, cfg.data.max_seq_len)], device=device)
+            pred_clean, prob_clean = classify(classifier, clean_ids)
+
+            if perturbed_mnemonics is not None:
+                # Pre-generated perturbed opcode sequence loaded from
+                # cfg.data.perturbed_opcode_dir (paired to this clean sample
+                # by sha256 above) -- not synthesized here.
+                perturbed = perturbed_mnemonics
+            elif cfg.perturbation.method == "random_swap":
+                # Fallback path, only reached if perturbed_opcode_dir wasn't set.
+                perturbed = perturb_sequence(mnemonics, vocab, cfg.perturbation.n_swaps, rng)
+            else:
+                perturbed = mnemonics
+            perturbed_ids = torch.tensor([vocab.encode(perturbed, cfg.data.max_seq_len)], device=device)
+            pred_perturbed, prob_perturbed = classify(classifier, perturbed_ids)
+
+            purified_ids = run_purification(method, vae, diffusion, perturbed_ids, purify_steps)
+            pred_purified, prob_purified = classify(classifier, purified_ids)
+
+            # Direct per-sample comparison: did purification change the verdict
+            # relative to the unpurified perturbed input?
+            perturbed_label = LABELS[pred_perturbed.item()]
+            purified_label = LABELS[pred_purified.item()]
+            flipped = perturbed_label != purified_label
+            flip_direction = None
+            if flipped:
+                flip_direction = f"{perturbed_label}_to_{purified_label}"
+
+            record = {
+                "sha256": sha256,
+                "true_label": LABELS[label],
+                "purification_method": method,
+                "pred_clean": LABELS[pred_clean.item()],
+                "pred_perturbed": perturbed_label,
+                "pred_purified": purified_label,
+                "conf_clean": prob_clean.max().item(),
+                "conf_perturbed": prob_perturbed.max().item(),
+                "conf_purified": prob_purified.max().item(),
+                "flipped_by_purification": flipped,
+                "flip_direction": flip_direction,
+            }
+            results.append(record)
+            out_f.write(json.dumps(record) + "\n")
+
+            if cfg.output.save_purified_opcode_records:
+                purified_records = vocab.decode_to_records(purified_ids[0].tolist())
+                out_path = os.path.join(cfg.output.purified_records_dir, f"{sha256}.json")
+                with open(out_path, "w") as pf:
+                    json.dump(purified_records, pf)
+
+    malicious_results = [r for r in results if r["true_label"] == "malicious"]
+    benign_results = [r for r in results if r["true_label"] == "benign"]
+
+    def rate(results_subset, pred_key, target_label):
+        n_sub = len(results_subset)
+        if n_sub == 0:
+            return None
+        return sum(1 for r in results_subset if r[pred_key] == target_label) / n_sub
+
+    def avg_conf(results_subset, conf_key):
+        n_sub = len(results_subset)
+        if n_sub == 0:
+            return None
+        return sum(r[conf_key] for r in results_subset) / n_sub
+
+    def flip_counts(results_subset):
+        n_flipped = sum(1 for r in results_subset if r["flipped_by_purification"])
+        n_to_malicious = sum(1 for r in results_subset if r["flip_direction"] == "benign_to_malicious")
+        n_to_benign = sum(1 for r in results_subset if r["flip_direction"] == "malicious_to_benign")
+        return n_flipped, n_to_malicious, n_to_benign
+
+    # --- MALICIOUS-ONLY: same metrics/keys as before (detection rates -- higher is better) ---
+    if malicious_results:
+        n_m = len(malicious_results)
+        n_flipped_m, n_recovered, n_broken = flip_counts(malicious_results)
+        det_clean = rate(malicious_results, "pred_clean", "malicious")
+        det_perturbed = rate(malicious_results, "pred_perturbed", "malicious")
+        det_purified = rate(malicious_results, "pred_purified", "malicious")
+        print_metrics(f"inference summary - MALICIOUS ONLY (purification={method})", {
+            "n_samples": n_m,
+            "purification_method": method,
+            # --- no purification (raw attack) baseline ---
+            "detection_rate_clean": det_clean,
+            "detection_rate_perturbed_no_purification": det_perturbed,
+            # --- after purification, using the selected method ---
+            "detection_rate_after_purification": det_purified,
+            # --- the actual difference purification made ---
+            "detection_rate_delta_purified_minus_perturbed": det_purified - det_perturbed,
+            "avg_confidence_clean": avg_conf(malicious_results, "conf_clean"),
+            "avg_confidence_perturbed": avg_conf(malicious_results, "conf_perturbed"),
+            "avg_confidence_purified": avg_conf(malicious_results, "conf_purified"),
+            "n_flipped_by_purification": n_flipped_m,
+            "n_recovered_benign_to_malicious": n_recovered,  # purification restored detection
+            "n_broken_malicious_to_benign": n_broken,        # purification hurt detection
+        })
+
+    # --- BENIGN-ONLY: false-positive framing (lower is better). Flip
+    # direction is read the OPPOSITE way here vs. the malicious block:
+    # a benign sample flipping to "malicious" after purification is a NEW
+    # false positive (bad); flipping back to "benign" is a false positive
+    # that purification fixed (good). ---
+    if benign_results:
+        n_b = len(benign_results)
+        n_flipped_b, n_new_fp, n_fixed_fp = flip_counts(benign_results)
+        fp_clean = rate(benign_results, "pred_clean", "malicious")
+        fp_perturbed = rate(benign_results, "pred_perturbed", "malicious")
+        fp_purified = rate(benign_results, "pred_purified", "malicious")
+        print_metrics(f"inference summary - BENIGN ONLY (purification={method})", {
+            "n_samples": n_b,
+            "purification_method": method,
+            # --- false positive rate before any purification ---
+            "false_positive_rate_clean": fp_clean,
+            "false_positive_rate_perturbed_no_purification": fp_perturbed,
+            # --- false positive rate after purification ---
+            "false_positive_rate_after_purification": fp_purified,
+            # --- the actual difference purification made (negative = fewer FPs, good) ---
+            "false_positive_rate_delta_purified_minus_perturbed": fp_purified - fp_perturbed,
+            "avg_confidence_clean": avg_conf(benign_results, "conf_clean"),
+            "avg_confidence_perturbed": avg_conf(benign_results, "conf_perturbed"),
+            "avg_confidence_purified": avg_conf(benign_results, "conf_purified"),
+            "n_flipped_by_purification": n_flipped_b,
+            "n_new_false_positives_from_purification": n_new_fp,   # purification broke a correct benign call
+            "n_false_positives_fixed_by_purification": n_fixed_fp,  # purification fixed a perturbation-induced FP
+        })
+
+    # --- OVERALL: both classes combined, accuracy framing (higher is better) ---
+    n = len(results)
+    if n:
+        n_flipped, n_flip_to_malicious, n_flip_to_benign = flip_counts(results)
+        acc_clean = sum(1 for r in results if r["pred_clean"] == r["true_label"]) / n
+        acc_perturbed = sum(1 for r in results if r["pred_perturbed"] == r["true_label"]) / n
+        acc_purified = sum(1 for r in results if r["pred_purified"] == r["true_label"]) / n
+        print_metrics(f"inference summary - OVERALL, both classes (purification={method})", {
+            "n_samples": n,
+            "n_malicious": len(malicious_results),
+            "n_benign": len(benign_results),
+            "purification_method": method,
+            "accuracy_clean": acc_clean,
+            "accuracy_perturbed_no_purification": acc_perturbed,
+            "accuracy_after_purification": acc_purified,
+            "accuracy_delta_purified_minus_perturbed": acc_purified - acc_perturbed,
+            "avg_confidence_clean": avg_conf(results, "conf_clean"),
+            "avg_confidence_perturbed": avg_conf(results, "conf_perturbed"),
+            "avg_confidence_purified": avg_conf(results, "conf_purified"),
+            "n_flipped_by_purification": n_flipped,
+            "n_flipped_to_malicious": n_flip_to_malicious,
+            "n_flipped_to_benign": n_flip_to_benign,
+            "results_path": cfg.output.results_path,
+        })
+
+
+if __name__ == "__main__":
+    main()
