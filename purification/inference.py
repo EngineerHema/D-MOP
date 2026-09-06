@@ -4,37 +4,70 @@ Inference pipeline: real opcode sequence -> perturb -> classify (no purification
 
 Driven entirely by configs/inference_config.yaml.
 
-Every run ALWAYS reports three classifications per sample so you can see the
-purification's effect directly:
-    - pred_clean       : classifier on the original, unperturbed sequence.
-    - pred_perturbed   : classifier on the perturbed sequence, BEFORE any
-                          purification. This is the "no purification" baseline.
-    - pred_purified    : classifier on the sequence AFTER purification, using
-                          whichever method is selected (see below).
+Every run ALWAYS reports FOUR classifications per sample so you can see
+purification's effect from every angle:
+    - pred_clean            : classifier on the original, unperturbed
+                               sequence. No purification involved at all.
+    - pred_perturbed        : classifier on the perturbed sequence, BEFORE
+                               any purification. The "no purification"
+                               attack baseline.
+    - pred_purified         : classifier on the perturbed sequence AFTER
+                               purification. This is the number that
+                               matters operationally (does purification
+                               recover/hurt detection under attack).
+    - pred_clean_purified   : classifier on the CLEAN sequence after being
+                               run through the SAME purification pipeline,
+                               with no attack involved at all. This isolates
+                               purification's own destructive effect from
+                               its response to an actual perturbation --
+                               e.g. if benign FPR spikes under
+                               pred_purified, pred_clean_purified tells you
+                               whether that's purification overreacting to
+                               the attack, or whether purification is just
+                               generally destructive to this classifier's
+                               decision boundary regardless of input.
 
-Which purification technique produces pred_purified is controlled by
-cfg.purification.method, one of:
+Which purification technique produces pred_purified / pred_clean_purified is
+controlled by cfg.purification.method, one of:
     - "vae_only"       : encode -> decode through the VAE, skip the diffusion
                          purifier entirely. Tells you whether the VAE's
                          encode/decode bottleneck alone removes the perturbation.
     - "vae_diffusion"  : encode -> diffusion purify in latent space -> decode.
                          The full pipeline as originally written.
 
-The summary at the end always reports the perturbed-vs-purified difference
-(detection rate delta, and per-sample flip counts) regardless of which
-purification method was used, so you can directly compare "no purification"
-against whichever purification method you chose.
+The summary at the end always reports:
+    - perturbed-vs-purified difference (does purification help under attack)
+    - clean-vs-clean_purified difference (does purification hurt with no
+      attack at all -- purification's own cost, isolated)
+regardless of which purification method was used, so both effects are
+directly comparable.
 
-Every sample -- malicious AND benign -- goes through the same clean ->
-perturbed -> purified pipeline. Three summaries are printed at the end:
+Every sample -- malicious AND benign -- goes through the full pipeline.
+Three summaries are printed at the end:
     - MALICIOUS ONLY : detection-rate framing (higher = better).
     - BENIGN ONLY    : false-positive-rate framing (lower = better) -- this
                         is what tells you whether purification is hurting
-                        benign samples (e.g. flipping them to "malicious").
+                        benign samples (e.g. flipping them to "malicious"),
+                        both under attack and with no attack at all.
     - OVERALL        : both classes combined, accuracy framing.
 Each includes rates, average predicted-class confidence, and raw sample/flip
 counts. results_path now contains a record for every sample (both classes),
 not just malicious ones.
+
+DATA SOURCE (local dirs OR Hugging Face streaming)
+----------------------------------------------------
+Clean and perturbed opcode sequences can each come from either:
+  - a local directory of <sha256>.json files (cfg.data.clean_opcode_dir /
+    cfg.data.perturbed_opcode_dir), or
+  - a Hugging Face-hosted shard category (cfg.data.clean_hf_category /
+    cfg.data.perturbed_hf_category), when cfg.data.use_hf_streaming: true.
+
+Both sides read the SAME manifest (cfg.data.manifest_paths /
+cfg.data.hf_manifest_files); only the opcode source differs per side. This
+mirrors how build_opcode_sources()/HFShardStore work in hf_stream.py: only
+shards actually needed for the samples being read are downloaded, and
+anything already extracted under cfg.data.cache_dir is reused as-is with no
+re-download (see HFShardStore._ensure_shard's cache-hit path).
 
 IMPORTANT: classifier.model_class in the config must point to your actual
 classifier model class (e.g. "classifier_model.CNNLSTMClassifier") so the
@@ -161,11 +194,12 @@ def resolve_purification_method(cfg, cli_override):
     return method
 
 
-def run_purification(method, vae, diffusion, perturbed_ids, purify_steps):
-    """Always purifies (there is no 'skip' option here -- pred_perturbed
-    already covers the no-purification case). Returns purified token ids."""
+def run_purification(method, vae, diffusion, ids, purify_steps):
+    """Always purifies (there is no 'skip' option here). Works on ANY input
+    ids -- perturbed OR clean -- since the pipeline itself doesn't care
+    which one it's given. Returns purified token ids."""
     with torch.no_grad():
-        mu, logvar = vae.encoder(perturbed_ids)
+        mu, logvar = vae.encoder(ids)
         z = vae.reparameterize(mu, logvar)
 
         if method == "vae_diffusion":
@@ -178,6 +212,49 @@ def run_purification(method, vae, diffusion, perturbed_ids, purify_steps):
     return purified_ids
 
 
+def build_side_data_cfg(base_data_cfg, use_hf_streaming, local_dir=None, hf_category=None):
+    """Returns a deepcopy of base_data_cfg with ONLY this side's opcode
+    source overridden, leaving manifest_paths / hf_manifest_files (shared
+    by both sides) untouched.
+
+    This is the fix for a real bug: previously only cfg.data["opcode_dirs"]
+    was overridden per side. That's a no-op under HF streaming, because
+    build_opcode_sources() branches on cfg.data.use_hf_streaming and, when
+    true, builds sources from cfg.data.hf_opcode_categories instead of
+    opcode_dirs entirely -- so both the "clean" and "perturbed" datasets
+    would silently read from the SAME HF category (whatever
+    hf_opcode_categories was set to at the top level), comparing clean vs.
+    clean instead of clean vs. perturbed. Overriding hf_opcode_categories
+    per side here is what actually makes the two sides diverge.
+    """
+    data_cfg = copy.deepcopy(base_data_cfg)
+    if use_hf_streaming:
+        if not hf_category:
+            raise ValueError(
+                "use_hf_streaming=true requires both data.clean_hf_category "
+                "and data.perturbed_hf_category to be set"
+            )
+        data_cfg["hf_opcode_categories"] = [hf_category]
+    else:
+        if not local_dir:
+            raise ValueError(
+                "use_hf_streaming=false requires clean_opcode_dir / "
+                "perturbed_opcode_dir (or opcode_dirs) to be set"
+            )
+        data_cfg["opcode_dirs"] = [local_dir]
+    return data_cfg
+
+
+def flip_counts_generic(results_subset, flipped_key, direction_key):
+    """Generic version of the flip-counting logic, parameterized by which
+    pair of record keys to read. Used for both the perturbed->purified
+    flips and the clean->clean_purified flips (same shape, different keys)."""
+    n_flipped = sum(1 for r in results_subset if r[flipped_key])
+    n_to_malicious = sum(1 for r in results_subset if r[direction_key] == "benign_to_malicious")
+    n_to_benign = sum(1 for r in results_subset if r[direction_key] == "malicious_to_benign")
+    return n_flipped, n_to_malicious, n_to_benign
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/inference_config.yaml")
@@ -187,9 +264,9 @@ def main():
         default=None,
         help="Override cfg.purification.method: 'vae_only' (VAE encode/decode, "
              "no diffusion) or 'vae_diffusion' (full pipeline). Every run always "
-             "reports clean / perturbed(no purification) / purified so the two "
-             "are directly comparable. Defaults to config value, or "
-             "'vae_diffusion' if unset.",
+             "reports clean / perturbed(no purification) / purified / "
+             "clean_purified so all four are directly comparable. Defaults to "
+             "config value, or 'vae_diffusion' if unset.",
     )
     args = parser.parse_args()
 
@@ -219,26 +296,43 @@ def main():
                 setattr(data_cfg, key, value)
         return data_cfg
 
-    perturbed_opcode_dir = cfg.data.get("perturbed_opcode_dir")
-    clean_opcode_dir = cfg.data.get("clean_opcode_dir") or (cfg.data.opcode_dirs[0]
-        if cfg.data.get("opcode_dirs") else None)
+    use_hf_streaming = bool(cfg.data.get("use_hf_streaming", False))
 
-    # --- clean samples (always loaded from clean_opcode_dir) ---
-    clean_data_cfg = copy.deepcopy(cfg.data)
-    clean_data_cfg["opcode_dirs"] = [clean_opcode_dir]
+    if use_hf_streaming:
+        clean_hf_category = cfg.data.get("clean_hf_category")
+        perturbed_hf_category = cfg.data.get("perturbed_hf_category")
+        clean_opcode_dir = perturbed_opcode_dir = None
+        print(
+            f"[inference] use_hf_streaming=true -- clean_hf_category="
+            f"{clean_hf_category!r}, perturbed_hf_category={perturbed_hf_category!r}, "
+            f"cache_dir={cfg.data.get('cache_dir', './hf_cache')!r} "
+            "(shards already extracted under cache_dir are reused, not "
+            "re-downloaded -- only missing shards trigger network I/O)"
+        )
+    else:
+        clean_hf_category = perturbed_hf_category = None
+        perturbed_opcode_dir = cfg.data.get("perturbed_opcode_dir")
+        clean_opcode_dir = cfg.data.get("clean_opcode_dir") or (cfg.data.opcode_dirs[0]
+            if cfg.data.get("opcode_dirs") else None)
+
+    # --- clean samples (always loaded from clean_opcode_dir / clean_hf_category) ---
+    clean_data_cfg = build_side_data_cfg(
+        cfg.data, use_hf_streaming, local_dir=clean_opcode_dir, hf_category=clean_hf_category,
+    )
     clean_data_cfg = force_test_split(clean_data_cfg)
     clean_datasets, _ = build_datasets(clean_data_cfg)
     clean_samples = clean_datasets["test"].samples  # (mnemonics, label, sha256)
 
-    use_pregenerated_perturbed = bool(perturbed_opcode_dir)
+    use_pregenerated_perturbed = bool(perturbed_hf_category) if use_hf_streaming else bool(perturbed_opcode_dir)
 
     if use_pregenerated_perturbed:
         # --- perturbed samples come from real, pre-generated files, NOT
-        # perturb_sequence(). Same manifest, different directory. We pair
+        # perturb_sequence(). Same manifest, different opcode source. We pair
         # clean <-> perturbed by sha256 rather than assuming row order or
-        # sample-count parity between the two directories. ---
-        perturbed_data_cfg = copy.deepcopy(cfg.data)
-        perturbed_data_cfg["opcode_dirs"] = [perturbed_opcode_dir]
+        # sample-count parity between the two sources. ---
+        perturbed_data_cfg = build_side_data_cfg(
+            cfg.data, use_hf_streaming, local_dir=perturbed_opcode_dir, hf_category=perturbed_hf_category,
+        )
         perturbed_data_cfg = force_test_split(perturbed_data_cfg)
         perturbed_datasets, _ = build_datasets(perturbed_data_cfg)
         perturbed_samples = perturbed_datasets["test"].samples
@@ -266,7 +360,8 @@ def main():
         )
         test_samples = paired_samples
     else:
-        # Fallback: no perturbed_opcode_dir set -> perturb on the fly as before.
+        # Fallback: no perturbed_opcode_dir/perturbed_hf_category set ->
+        # perturb on the fly as before.
         test_samples = [(mnemonics, None, label, sha256) for mnemonics, label, sha256 in clean_samples]
 
     classifier = build_classifier(cfg, vocab, device)
@@ -292,11 +387,13 @@ def main():
     if cfg.output.save_purified_opcode_records:
         os.makedirs(cfg.output.purified_records_dir, exist_ok=True)
 
-    # Run every sample -- malicious AND benign -- through clean/perturbed/
-    # purified classification. Benign samples are included so we can see
-    # whether purification introduces new false positives (flips a benign
-    # sample to "malicious") or otherwise degrades benign accuracy, not just
-    # whether it helps recover malicious detection.
+    # Run every sample -- malicious AND benign -- through clean / perturbed /
+    # purified / clean_purified classification. Benign samples are included
+    # so we can see whether purification introduces new false positives
+    # (flips a benign sample to "malicious") or otherwise degrades benign
+    # accuracy, both under attack (pred_purified) and with NO attack at all
+    # (pred_clean_purified) -- the latter isolates purification's own cost
+    # from its response to a perturbation.
     samples_to_process = test_samples  # (clean_mn, perturbed_mn, label, sha256)
     results = []
 
@@ -307,22 +404,35 @@ def main():
 
             if perturbed_mnemonics is not None:
                 # Pre-generated perturbed opcode sequence loaded from
-                # cfg.data.perturbed_opcode_dir (paired to this clean sample
-                # by sha256 above) -- not synthesized here.
+                # cfg.data.perturbed_opcode_dir / perturbed_hf_category
+                # (paired to this clean sample by sha256 above) -- not
+                # synthesized here.
                 perturbed = perturbed_mnemonics
             elif cfg.perturbation.method == "random_swap":
-                # Fallback path, only reached if perturbed_opcode_dir wasn't set.
+                # Fallback path, only reached if no pre-generated perturbed
+                # source was set.
                 perturbed = perturb_sequence(mnemonics, vocab, cfg.perturbation.n_swaps, rng)
             else:
                 perturbed = mnemonics
             perturbed_ids = torch.tensor([vocab.encode(perturbed, cfg.data.max_seq_len)], device=device)
             pred_perturbed, prob_perturbed = classify(classifier, perturbed_ids)
 
+            # Purification applied to the PERTURBED input -- the
+            # operationally meaningful case (does purification recover
+            # detection / avoid new false positives under attack).
             purified_ids = run_purification(method, vae, diffusion, perturbed_ids, purify_steps)
             pred_purified, prob_purified = classify(classifier, purified_ids)
 
-            # Direct per-sample comparison: did purification change the verdict
-            # relative to the unpurified perturbed input?
+            # Purification applied to the CLEAN input, with NO attack
+            # involved at all. Isolates purification's own destructive
+            # effect (if any) from its response to a perturbation -- e.g.
+            # if benign samples flip to "malicious" here too, purification
+            # itself is the problem, not just its reaction to an attack.
+            clean_purified_ids = run_purification(method, vae, diffusion, clean_ids, purify_steps)
+            pred_clean_purified, prob_clean_purified = classify(classifier, clean_purified_ids)
+
+            # Direct per-sample comparison: did purification change the
+            # verdict relative to the unpurified perturbed input?
             perturbed_label = LABELS[pred_perturbed.item()]
             purified_label = LABELS[pred_purified.item()]
             flipped = perturbed_label != purified_label
@@ -330,18 +440,31 @@ def main():
             if flipped:
                 flip_direction = f"{perturbed_label}_to_{purified_label}"
 
+            # Same comparison, but clean vs. clean_purified -- purification's
+            # cost with no attack in the picture at all.
+            clean_label = LABELS[pred_clean.item()]
+            clean_purified_label = LABELS[pred_clean_purified.item()]
+            flipped_clean = clean_label != clean_purified_label
+            clean_flip_direction = None
+            if flipped_clean:
+                clean_flip_direction = f"{clean_label}_to_{clean_purified_label}"
+
             record = {
                 "sha256": sha256,
                 "true_label": LABELS[label],
                 "purification_method": method,
-                "pred_clean": LABELS[pred_clean.item()],
+                "pred_clean": clean_label,
                 "pred_perturbed": perturbed_label,
                 "pred_purified": purified_label,
+                "pred_clean_purified": clean_purified_label,
                 "conf_clean": prob_clean.max().item(),
                 "conf_perturbed": prob_perturbed.max().item(),
                 "conf_purified": prob_purified.max().item(),
+                "conf_clean_purified": prob_clean_purified.max().item(),
                 "flipped_by_purification": flipped,
                 "flip_direction": flip_direction,
+                "flipped_clean_by_purification": flipped_clean,
+                "clean_flip_direction": clean_flip_direction,
             }
             results.append(record)
             out_f.write(json.dumps(record) + "\n")
@@ -367,73 +490,85 @@ def main():
             return None
         return sum(r[conf_key] for r in results_subset) / n_sub
 
-    def flip_counts(results_subset):
-        n_flipped = sum(1 for r in results_subset if r["flipped_by_purification"])
-        n_to_malicious = sum(1 for r in results_subset if r["flip_direction"] == "benign_to_malicious")
-        n_to_benign = sum(1 for r in results_subset if r["flip_direction"] == "malicious_to_benign")
-        return n_flipped, n_to_malicious, n_to_benign
-
     # --- MALICIOUS-ONLY: same metrics/keys as before (detection rates -- higher is better) ---
     if malicious_results:
         n_m = len(malicious_results)
-        n_flipped_m, n_recovered, n_broken = flip_counts(malicious_results)
+        n_flipped_m, n_recovered, n_broken = flip_counts_generic(
+            malicious_results, "flipped_by_purification", "flip_direction",
+        )
+        n_flipped_clean_m, n_recovered_clean, n_broken_clean = flip_counts_generic(
+            malicious_results, "flipped_clean_by_purification", "clean_flip_direction",
+        )
         det_clean = rate(malicious_results, "pred_clean", "malicious")
         det_perturbed = rate(malicious_results, "pred_perturbed", "malicious")
         det_purified = rate(malicious_results, "pred_purified", "malicious")
+        det_clean_purified = rate(malicious_results, "pred_clean_purified", "malicious")
         print_metrics(f"inference summary - MALICIOUS ONLY (purification={method})", {
             "n_samples": n_m,
             "purification_method": method,
-            # --- no purification (raw attack) baseline ---
             "detection_rate_clean": det_clean,
             "detection_rate_perturbed_no_purification": det_perturbed,
-            # --- after purification, using the selected method ---
             "detection_rate_after_purification": det_purified,
-            # --- the actual difference purification made ---
             "detection_rate_delta_purified_minus_perturbed": det_purified - det_perturbed,
+            "detection_rate_clean_after_purification_no_attack": det_clean_purified,
+            "detection_rate_delta_clean_purified_minus_clean": det_clean_purified - det_clean,
             "avg_confidence_clean": avg_conf(malicious_results, "conf_clean"),
             "avg_confidence_perturbed": avg_conf(malicious_results, "conf_perturbed"),
             "avg_confidence_purified": avg_conf(malicious_results, "conf_purified"),
+            "avg_confidence_clean_purified": avg_conf(malicious_results, "conf_clean_purified"),
             "n_flipped_by_purification": n_flipped_m,
-            "n_recovered_benign_to_malicious": n_recovered,  # purification restored detection
-            "n_broken_malicious_to_benign": n_broken,        # purification hurt detection
+            "n_recovered_benign_to_malicious": n_recovered,
+            "n_broken_malicious_to_benign": n_broken,
+            "n_flipped_clean_by_purification_no_attack": n_flipped_clean_m,
+            "n_broken_clean_malicious_to_benign_no_attack": n_broken_clean,
         })
 
-    # --- BENIGN-ONLY: false-positive framing (lower is better). Flip
-    # direction is read the OPPOSITE way here vs. the malicious block:
-    # a benign sample flipping to "malicious" after purification is a NEW
-    # false positive (bad); flipping back to "benign" is a false positive
-    # that purification fixed (good). ---
+    # --- BENIGN-ONLY: false-positive framing (lower is better). ---
     if benign_results:
         n_b = len(benign_results)
-        n_flipped_b, n_new_fp, n_fixed_fp = flip_counts(benign_results)
+        n_flipped_b, n_new_fp, n_fixed_fp = flip_counts_generic(
+            benign_results, "flipped_by_purification", "flip_direction",
+        )
+        n_flipped_clean_b, n_new_fp_clean, n_fixed_fp_clean = flip_counts_generic(
+            benign_results, "flipped_clean_by_purification", "clean_flip_direction",
+        )
         fp_clean = rate(benign_results, "pred_clean", "malicious")
         fp_perturbed = rate(benign_results, "pred_perturbed", "malicious")
         fp_purified = rate(benign_results, "pred_purified", "malicious")
+        fp_clean_purified = rate(benign_results, "pred_clean_purified", "malicious")
         print_metrics(f"inference summary - BENIGN ONLY (purification={method})", {
             "n_samples": n_b,
             "purification_method": method,
-            # --- false positive rate before any purification ---
             "false_positive_rate_clean": fp_clean,
             "false_positive_rate_perturbed_no_purification": fp_perturbed,
-            # --- false positive rate after purification ---
             "false_positive_rate_after_purification": fp_purified,
-            # --- the actual difference purification made (negative = fewer FPs, good) ---
             "false_positive_rate_delta_purified_minus_perturbed": fp_purified - fp_perturbed,
+            "false_positive_rate_clean_after_purification_no_attack": fp_clean_purified,
+            "false_positive_rate_delta_clean_purified_minus_clean": fp_clean_purified - fp_clean,
             "avg_confidence_clean": avg_conf(benign_results, "conf_clean"),
             "avg_confidence_perturbed": avg_conf(benign_results, "conf_perturbed"),
             "avg_confidence_purified": avg_conf(benign_results, "conf_purified"),
+            "avg_confidence_clean_purified": avg_conf(benign_results, "conf_clean_purified"),
             "n_flipped_by_purification": n_flipped_b,
-            "n_new_false_positives_from_purification": n_new_fp,   # purification broke a correct benign call
-            "n_false_positives_fixed_by_purification": n_fixed_fp,  # purification fixed a perturbation-induced FP
+            "n_new_false_positives_from_purification": n_new_fp,
+            "n_false_positives_fixed_by_purification": n_fixed_fp,
+            "n_flipped_clean_by_purification_no_attack": n_flipped_clean_b,
+            "n_new_false_positives_from_purification_no_attack": n_new_fp_clean,
         })
 
     # --- OVERALL: both classes combined, accuracy framing (higher is better) ---
     n = len(results)
     if n:
-        n_flipped, n_flip_to_malicious, n_flip_to_benign = flip_counts(results)
+        n_flipped, n_flip_to_malicious, n_flip_to_benign = flip_counts_generic(
+            results, "flipped_by_purification", "flip_direction",
+        )
+        n_flipped_clean, n_flip_to_malicious_clean, n_flip_to_benign_clean = flip_counts_generic(
+            results, "flipped_clean_by_purification", "clean_flip_direction",
+        )
         acc_clean = sum(1 for r in results if r["pred_clean"] == r["true_label"]) / n
         acc_perturbed = sum(1 for r in results if r["pred_perturbed"] == r["true_label"]) / n
         acc_purified = sum(1 for r in results if r["pred_purified"] == r["true_label"]) / n
+        acc_clean_purified = sum(1 for r in results if r["pred_clean_purified"] == r["true_label"]) / n
         print_metrics(f"inference summary - OVERALL, both classes (purification={method})", {
             "n_samples": n,
             "n_malicious": len(malicious_results),
@@ -443,12 +578,18 @@ def main():
             "accuracy_perturbed_no_purification": acc_perturbed,
             "accuracy_after_purification": acc_purified,
             "accuracy_delta_purified_minus_perturbed": acc_purified - acc_perturbed,
+            "accuracy_clean_after_purification_no_attack": acc_clean_purified,
+            "accuracy_delta_clean_purified_minus_clean": acc_clean_purified - acc_clean,
             "avg_confidence_clean": avg_conf(results, "conf_clean"),
             "avg_confidence_perturbed": avg_conf(results, "conf_perturbed"),
             "avg_confidence_purified": avg_conf(results, "conf_purified"),
+            "avg_confidence_clean_purified": avg_conf(results, "conf_clean_purified"),
             "n_flipped_by_purification": n_flipped,
             "n_flipped_to_malicious": n_flip_to_malicious,
             "n_flipped_to_benign": n_flip_to_benign,
+            "n_flipped_clean_by_purification_no_attack": n_flipped_clean,
+            "n_flipped_to_malicious_no_attack": n_flip_to_malicious_clean,
+            "n_flipped_to_benign_no_attack": n_flip_to_benign_clean,
             "results_path": cfg.output.results_path,
         })
 

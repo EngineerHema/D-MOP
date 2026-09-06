@@ -4,18 +4,19 @@
 # =============================================================================
 
 data:
-  # One or more manifest .jsonl files, each line: {"sha256": ..., "label": "benign"/"malicious", ...}
-  manifest_paths:
-    - ../../data/train_manifest.jsonl
-  # Corresponding opcode-json directories (opcode JSON files named <sha256>.json)
-  # Must be same order/length as manifest_paths, OR a single shared dir for all.
-  opcode_dirs:
-    - ../../data/opcode_representation
-
-  vocab_path: ./artifacts/opcode_vocab.json
-  max_seq_len: 1000       # opcode sequences truncated/padded to this length
-  min_seq_len: 3          # samples with fewer opcodes than this are dropped
-
+  use_hf_streaming: true
+  cache_max_gb: null
+  shards_in_flight: 5
+  hf_repo_id: HemaTheHema/D-mop
+  hf_manifest_files:
+    - train_manifest.jsonl
+  hf_opcode_categories:
+    - opcode
+  cache_dir: ./hf_cache
+  vocab_path: ./artifacts/opcode_vocab.json   # stays local, it's tiny
+  max_seq_len: 1000
+  min_seq_len: 3
+  lazy_loading: true         # strongly recommended when streaming
   train_split: 0.8
   val_split: 0.1
   test_split: 0.1
@@ -51,7 +52,7 @@ training:
   class_weighted_loss: true         # auto-weight loss by inverse class frequency
   device: cuda                      # cuda | cpu | auto
   seed: 42
-  num_workers: 2
+  num_workers: 4
   checkpoint_dir: ./checkpoints
   log_dir: ./logs
 

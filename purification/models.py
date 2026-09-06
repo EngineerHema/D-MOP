@@ -36,11 +36,29 @@ class VAEEncoder(nn.Module):
 
 
 class VAEDecoder(nn.Module):
+    """
+    FIXED: previously fed the SAME latent-derived vector into the GRU at
+    every one of the `seq_len` timesteps (step_in was h0 repeated seq_len
+    times, with no variation across positions and no teacher forcing).
+    The GRU had to differentiate 1000 output positions purely from its own
+    recurrent state evolution with a constant, position-blind input -- an
+    extremely hard learning problem, and the root cause of token accuracy
+    plateauing (~0.33) while reconstruction loss kept slowly improving.
+
+    Fix: add a learned positional embedding, added to the (repeated) latent
+    context at each timestep, so the decoder input actually varies by
+    position. This is the minimal change that gives the GRU the information
+    it needs to produce position-specific outputs, without requiring
+    autoregressive teacher forcing (which would need a BOS token / vocab
+    changes and a training-time exposure-bias strategy).
+    """
     def __init__(self, vocab_size, cfg):
         super().__init__()
         m = cfg.model
         self.seq_len = cfg.data.max_seq_len
         self.fc = nn.Linear(m.latent_dim, m.decoder_rnn_hidden_size)
+        # learned per-position embedding, same width as the GRU input/hidden
+        self.pos_embed = nn.Embedding(self.seq_len, m.decoder_rnn_hidden_size)
         self.rnn = nn.GRU(
             m.decoder_rnn_hidden_size, m.decoder_rnn_hidden_size,
             num_layers=m.decoder_rnn_num_layers, batch_first=True,
@@ -51,8 +69,15 @@ class VAEDecoder(nn.Module):
         self.num_layers = m.decoder_rnn_num_layers
 
     def forward(self, z):
-        h0 = self.fc(z).unsqueeze(0).repeat(self.num_layers, 1, 1)   # (L, B, H)
-        step_in = h0[0:1].transpose(0, 1).repeat(1, self.seq_len, 1)  # (B, T, H)
+        B = z.size(0)
+        context = self.fc(z)                                        # (B, H)
+        h0 = context.unsqueeze(0).repeat(self.num_layers, 1, 1)      # (L, B, H)
+
+        positions = torch.arange(self.seq_len, device=z.device)     # (T,)
+        pos_emb = self.pos_embed(positions).unsqueeze(0)             # (1, T, H)
+        # context broadcast across time + distinct positional signal per step
+        step_in = context.unsqueeze(1) + pos_emb                     # (B, T, H)
+
         out, _ = self.rnn(step_in, h0)
         return self.out(self.drop(out))
 

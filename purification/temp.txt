@@ -1,0 +1,41 @@
+    """Focal Loss = (1 - pt)^gamma * CE"""
+    ce = nn.functional.cross_entropy(logits, targets, weight=weight, reduction="none")
+    pt = torch.exp(-ce)
+    loss = ((1 - pt) ** gamma) * ce
+    return loss.mean()
+Then replace the classifier-loss block inside the training loop (the part that starts with if use_classifier_loss:) with this upgraded version:
+Pythonif use_classifier_loss:
+                        purified_probs = torch.softmax(logits, dim=-1)
+                        soft_cls_logits = classifier_forward_from_probs(classifier, purified_probs)
+
+                        # ----- Focal or normal CE -----
+                        use_focal = bool(t.get("use_focal_loss", False))
+                        gamma = float(t.get("focal_gamma", 2.0))
+
+                        if use_focal:
+                            soft_cls_loss = focal_loss(soft_cls_logits, label, weight=cls_class_weights, gamma=gamma)
+                        else:
+                            soft_cls_loss = nn.functional.cross_entropy(soft_cls_logits, label, weight=cls_class_weights)
+
+                        if use_gumbel:
+                            # Curriculum: switch to hard + full gumbel weight after a certain epoch
+                            switch_epoch = int(t.get("gumbel_switch_epoch", 9999))
+                            cur_hard = gumbel_hard if epoch < switch_epoch else True
+                            cur_gumbel_w = gumbel_cls_weight if epoch < switch_epoch else 1.0
+
+                            gumbel_probs = gumbel_softmax_sample(logits, tau=gumbel_tau, hard=cur_hard)
+                            gumbel_cls_logits = classifier_forward_from_probs(classifier, gumbel_probs)
+
+                            if use_focal:
+                                gumbel_cls_loss = focal_loss(gumbel_cls_logits, label, weight=cls_class_weights, gamma=gamma)
+                            else:
+                                gumbel_cls_loss = nn.functional.cross_entropy(gumbel_cls_logits, label, weight=cls_class_weights)
+
+                            cls_loss = (1.0 - cur_gumbel_w) * soft_cls_loss + cur_gumbel_w * gumbel_cls_loss
+                            cls_logits_for_metrics = gumbel_cls_logits
+                        else:
+                            cls_loss = soft_cls_loss
+                            cls_logits_for_metrics = soft_cls_logits
+
+                        loss = loss + cls_weight * cls_loss
+Summary of upgrades
