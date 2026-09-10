@@ -92,7 +92,14 @@ import torch
 from tqdm import tqdm
 
 from config_loader import load_config, resolve_device
-from data import build_datasets, perturb_sequence, Vocab
+from data import (
+    build_datasets,
+    perturb_sequence,
+    Vocab,
+    OpcodeDataset,
+    OpcodeDatasetLazy,
+    _opcode_path,
+)
 from models import VAE, DiffusionPurifier
 from utils import print_metrics
 
@@ -245,6 +252,55 @@ def build_side_data_cfg(base_data_cfg, use_hf_streaming, local_dir=None, hf_cate
     return data_cfg
 
 
+def get_raw_rows(dataset):
+    """Returns a uniform list of (label, sha256, get_mnemonics) regardless of
+    which dataset backend build_datasets() handed back:
+
+      - OpcodeDataset (data.lazy_loading: false, the default): mnemonics
+        were already read into memory as dataset.samples entries of
+        (mnemonics, label, sha256). get_mnemonics() here is just a closure
+        returning that already-in-memory list -- no I/O.
+
+      - OpcodeDatasetLazy (data.lazy_loading: true): dataset.indexed only
+        holds (opcode_source, label, sha256) -- the whole point of lazy
+        loading is that the opcode json file for a sample is NOT read until
+        something actually needs its mnemonics. get_mnemonics() here opens
+        and parses that one file, using the exact same _opcode_path()
+        resolution data.py's own OpcodeDatasetLazy.__getitem__ uses
+        (including triggering an on-demand HF shard download for
+        HFShardStore-backed sources, cached afterward).
+
+    Callers should NOT call get_mnemonics() for every row up front -- doing
+    so throws away the lazy-loading benefit entirely (back to reading every
+    opcode file on disk, twice, for both the clean and perturbed sides).
+    Instead: use the (label, sha256) part to do sha256 pairing and apply
+    --limit first, and only call get_mnemonics() for rows that survive
+    both steps.
+    """
+    if isinstance(dataset, OpcodeDataset):
+        rows = []
+        for mnemonics, label, sha256 in dataset.samples:
+            rows.append((label, sha256, (lambda m=mnemonics: m)))
+        return rows
+
+    if isinstance(dataset, OpcodeDatasetLazy):
+        rows = []
+        for opcode_source, label, sha256 in dataset.indexed:
+            def _resolve(opcode_source=opcode_source, sha256=sha256):
+                opcode_path = _opcode_path(opcode_source, sha256)
+                with open(opcode_path) as f:
+                    records = json.load(f)
+                return [r["mnemonic"] for r in records if "mnemonic" in r]
+            rows.append((label, sha256, _resolve))
+        return rows
+
+    raise TypeError(
+        f"get_raw_rows() doesn't know how to read rows from dataset type "
+        f"{type(dataset).__name__} -- expected OpcodeDataset or "
+        f"OpcodeDatasetLazy (see data.py)."
+    )
+
+
 def flip_counts_generic(results_subset, flipped_key, direction_key):
     """Generic version of the flip-counting logic, parameterized by which
     pair of record keys to read. Used for both the perturbed->purified
@@ -267,6 +323,15 @@ def main():
              "reports clean / perturbed(no purification) / purified / "
              "clean_purified so all four are directly comparable. Defaults to "
              "config value, or 'vae_diffusion' if unset.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Only run inference on the first N paired samples (clean+"
+             "perturbed, both classes combined), instead of the full set. "
+             "Useful for quick smoke tests. If not given, runs on all "
+             "available samples (the previous default behavior).",
     )
     args = parser.parse_args()
 
@@ -321,7 +386,10 @@ def main():
     )
     clean_data_cfg = force_test_split(clean_data_cfg)
     clean_datasets, _ = build_datasets(clean_data_cfg)
-    clean_samples = clean_datasets["test"].samples  # (mnemonics, label, sha256)
+    # (label, sha256, get_mnemonics) -- get_mnemonics() only reads the opcode
+    # file from disk when actually called (no-op / already-in-memory lookup
+    # for eager OpcodeDataset; real file read for lazy OpcodeDatasetLazy).
+    clean_rows = get_raw_rows(clean_datasets["test"])
 
     use_pregenerated_perturbed = bool(perturbed_hf_category) if use_hf_streaming else bool(perturbed_opcode_dir)
 
@@ -335,40 +403,61 @@ def main():
         )
         perturbed_data_cfg = force_test_split(perturbed_data_cfg)
         perturbed_datasets, _ = build_datasets(perturbed_data_cfg)
-        perturbed_samples = perturbed_datasets["test"].samples
+        perturbed_rows = get_raw_rows(perturbed_datasets["test"])
 
-        perturbed_by_sha = {sha: (mnemonics, label) for mnemonics, label, sha in perturbed_samples}
+        # sha256 -> (label, get_mnemonics). Building this dict only touches
+        # labels/sha256s, never calls get_mnemonics(), so it's cheap even
+        # under lazy_loading (no opcode files opened yet).
+        perturbed_by_sha = {sha256: (label, get_mnemonics) for label, sha256, get_mnemonics in perturbed_rows}
 
-        paired_samples = []  # (clean_mnemonics, perturbed_mnemonics, label, sha256)
+        paired_samples = []  # (get_clean_mnemonics, get_perturbed_mnemonics, label, sha256)
         missing = 0
         label_mismatch = 0
-        for mnemonics, label, sha256 in clean_samples:
+        for label, sha256, get_clean_mnemonics in clean_rows:
             match = perturbed_by_sha.get(sha256)
             if match is None:
                 missing += 1
                 continue
-            perturbed_mnemonics, perturbed_label = match
+            perturbed_label, get_perturbed_mnemonics = match
             if perturbed_label != label:
                 label_mismatch += 1
                 continue
-            paired_samples.append((mnemonics, perturbed_mnemonics, label, sha256))
+            paired_samples.append((get_clean_mnemonics, get_perturbed_mnemonics, label, sha256))
 
         print(
             f"[inference] paired {len(paired_samples)} samples by sha256 "
-            f"(clean={len(clean_samples)}, perturbed={len(perturbed_samples)}, "
+            f"(clean={len(clean_rows)}, perturbed={len(perturbed_rows)}, "
             f"missing_in_perturbed_dir={missing}, label_mismatches={label_mismatch})"
         )
         test_samples = paired_samples
     else:
         # Fallback: no perturbed_opcode_dir/perturbed_hf_category set ->
         # perturb on the fly as before.
-        test_samples = [(mnemonics, None, label, sha256) for mnemonics, label, sha256 in clean_samples]
+        test_samples = [(get_mnemonics, None, label, sha256) for label, sha256, get_mnemonics in clean_rows]
 
     classifier = build_classifier(cfg, vocab, device)
 
     # VAE is always needed (both methods use it); diffusion only for vae_diffusion.
+    #
+    # VAE.__init__ in models.py is (vocab_size, pad_id, bos_id, cfg) -- the
+    # decoder (VAEDecoder / VAETransformerDecoder) needs a bos_id to seed
+    # autoregressive decoding. This mirrors train_vae.py's own bos_id
+    # resolution EXACTLY: Vocab doesn't always define a bos_id attribute
+    # (it's optional, not a required part of the vocab format), and when
+    # it's missing, train_vae.py falls back to using pad_id as the BOS
+    # token instead. Whatever choice was made at training time is baked
+    # into the checkpoint's decoder weights -- resolving bos_id any other
+    # way here (e.g. requiring a "<BOS>" vocab entry) could silently seed
+    # decoding with the wrong start token even though nothing would crash.
+    bos_id = getattr(vocab, "bos_id", None)
+    if bos_id is None:
+        bos_id = vocab.pad_id
+        print(f"[bos] WARNING: vocab has no bos_id. Falling back to pad_id = {bos_id}")
+    else:
+        print(f"[bos] using bos_id = {bos_id}")
+
     vae_cfg = load_config(cfg.vae.config_path)
-    vae = VAE(vocab.size, vocab.pad_id, vae_cfg).to(device)
+    vae = VAE(vocab.size, vocab.pad_id, bos_id, vae_cfg).to(device)
     load_model_weights(vae, cfg.vae.checkpoint_path, device)
     vae.eval()
 
@@ -395,19 +484,34 @@ def main():
     # (pred_clean_purified) -- the latter isolates purification's own cost
     # from its response to a perturbation.
     samples_to_process = test_samples  # (clean_mn, perturbed_mn, label, sha256)
+    if args.limit is not None:
+        if args.limit < 0:
+            raise ValueError(f"--limit must be non-negative, got {args.limit}")
+        samples_to_process = samples_to_process[: args.limit]
+        print(
+            f"[inference] --limit={args.limit} -> running on "
+            f"{len(samples_to_process)}/{len(test_samples)} available samples"
+        )
+    else:
+        print(f"[inference] no --limit given -> running on all {len(test_samples)} samples")
     results = []
 
     with open(cfg.output.results_path, "w") as out_f:
-        for mnemonics, perturbed_mnemonics, label, sha256 in tqdm(samples_to_process, desc="[inference]"):
+        for get_mnemonics, get_perturbed_mnemonics, label, sha256 in tqdm(samples_to_process, desc="[inference]"):
+            # This is where opcode files are actually opened/parsed for
+            # lazy_loading -- deliberately deferred until here, i.e. only
+            # for samples that survived sha256 pairing AND --limit, not for
+            # the full manifest.
+            mnemonics = get_mnemonics()
             clean_ids = torch.tensor([vocab.encode(mnemonics, cfg.data.max_seq_len)], device=device)
             pred_clean, prob_clean = classify(classifier, clean_ids)
 
-            if perturbed_mnemonics is not None:
+            if get_perturbed_mnemonics is not None:
                 # Pre-generated perturbed opcode sequence loaded from
                 # cfg.data.perturbed_opcode_dir / perturbed_hf_category
                 # (paired to this clean sample by sha256 above) -- not
                 # synthesized here.
-                perturbed = perturbed_mnemonics
+                perturbed = get_perturbed_mnemonics()
             elif cfg.perturbation.method == "random_swap":
                 # Fallback path, only reached if no pre-generated perturbed
                 # source was set.

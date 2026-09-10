@@ -7,47 +7,50 @@
 # vae_config.yaml, diffusion_config.yaml) and only composed here.
 # =============================================================================
 data:
-  # --- Hugging Face streaming (no local opcode dirs needed) ---
-  # Clean and perturbed opcode sequences are pulled from two different
-  # shard categories in the SAME HF dataset repo. Both must already be
-  # uploaded (via build_index.py) as:
-  #   <category>_index.json  ->  {"<sha256>.json": "<category>_0000.tar", ...}
-  #   <category>_0000.tar, <category>_0001.tar, ...
-  use_hf_streaming: true
-  hf_repo_id: HemaTheHema/D-mop        # <-- fill in
-  hf_manifest_files:
-    - test_manifest.jsonl                        # filename as stored in the HF repo (shared by both sides)
-  clean_hf_category: normal_test                 # expects normal_test_index.json + normal_test_NNNN.tar
-  perturbed_hf_category: BMOP_test2              # expects BMOP_test2_index.json + BMOP_test2_NNNN.tar
+  manifest_paths:
+    - D:/Knights/test/manifest.jsonl
 
-  # Local cache for on-demand shard downloads. Shards already extracted
-  # here are reused as-is -- HFShardStore checks extract_dir.exists()
-  # before ever calling hf_hub_download, so re-running inference against
-  # data you've already pulled triggers NO network calls, only missing
-  # shards download.
-  cache_dir: ./hf_cache
-  cache_max_gb: 8.0        # set to null for an unlimited cache (download each shard once, keep forever)
+  use_hf_streaming: false
+
+  # Clean / benign-and-malicious-but-unattacked opcode sequences.
+  clean_opcode_dir: D:/Knights/test/normal_test
+
+  # Pre-generated ATTACKED opcode sequences, paired to clean_opcode_dir by
+  # sha256 (both read the same manifest above). Since this is now set,
+  # inference.py's use_pregenerated_perturbed check is True, so the
+  # `perturbation` section below is fully inert -- no on-the-fly
+  # random_swap will run; every "perturbed" sample is your real attack data.
+  perturbed_opcode_dir: D:/Knights/test/BMOP_test2
 
   vocab_path: ./artifacts/opcode_vocab.json
   max_seq_len: 1000
   min_seq_len: 3
-  # NOTE: inference.py forces train_split=0.0 / val_split=0.0 / test_split=1.0
-  # / split_seed=0 in code before calling build_datasets(), regardless of
-  # what's set here, so 100% of the manifest above always ends up in the
-  # test set. These keys are only listed for documentation -- you don't
-  # need to set them.
+  lazy_loading: true
+
+  # inference.py's force_test_split() overrides these to
+  # train=0 / val=0 / test=1 unconditionally, so 100% of the manifest is
+  # used for inference regardless of what's written here. Set explicitly
+  # anyway so the file documents the actual intent (no split, use it all).
+  train_split: 0.0
+  val_split: 0.0
+  test_split: 1.0
+  split_seed: 42
+
 classifier:
-  source_dir: /home/ibrahem/projects/D-MOP/cnn_lstm_pipeline/src
+  source_dir: D:/Knights/D-MOP/cnn_lstm_pipeline/src
   config_path: ./configs/classifier_config.yaml   # your existing config, unmodified
   model_class: classifier_model.CNNLSTMClassifier
   checkpoint_path: ./checkpoints/classifier/best.pt
+
 vae:
   config_path: ./configs/vae_config.yaml
   checkpoint_path: ./checkpoints/vae_best.pt
+
 diffusion:
   config_path: ./configs/diffusion_config.yaml
   checkpoint_path: ./checkpoints/diffusion_best.pt
   purify_steps: 40          # overrides diffusion_config.yaml's default if set
+
 # Which purification technique produces `pred_purified`, always compared
 # against `pred_perturbed` (no purification) in the results/summary.
 #   vae_only      -> VAE encode/decode only, diffusion checkpoint not loaded
@@ -55,17 +58,18 @@ diffusion:
 purification:
   method: vae_diffusion     # vae_only | vae_diffusion
                              # override per-run with --purification-method
+
 perturbation:
-  # Only used as a FALLBACK if neither perturbed_hf_category (streaming) nor
-  # perturbed_opcode_dir (local) is set -- i.e. if you don't have
-  # pre-generated perturbed data at all, inference.py will perturb_sequence()
-  # the clean samples on the fly using this config.
-  # Since perturbed_hf_category is set above, this section is ignored.
-  method: random_swap        # random_swap | none  (swap in a real adversarial method here)
+  # INERT: data.perturbed_opcode_dir is set above, so
+  # use_pregenerated_perturbed is True and inference.py never reaches this
+  # fallback. Kept only in case perturbed_opcode_dir is ever unset again.
+  method: random_swap
   n_swaps: 5
   seed: 123
+
 output:
   results_path: ./logs/inference_results.jsonl
   save_purified_opcode_records: true
   purified_records_dir: ./logs/purified_opcode_json
+
 device: cuda                # cuda | cpu | auto

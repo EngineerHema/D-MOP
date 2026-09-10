@@ -1,41 +1,808 @@
-    """Focal Loss = (1 - pt)^gamma * CE"""
-    ce = nn.functional.cross_entropy(logits, targets, weight=weight, reduction="none")
-    pt = torch.exp(-ce)
-    loss = ((1 - pt) ** gamma) * ce
-    return loss.mean()
-Then replace the classifier-loss block inside the training loop (the part that starts with if use_classifier_loss:) with this upgraded version:
-Pythonif use_classifier_loss:
-                        purified_probs = torch.softmax(logits, dim=-1)
-                        soft_cls_logits = classifier_forward_from_probs(classifier, purified_probs)
+(venv) PS D:\Knights\D-MOP\purification> python -u train_vae.py
+[data] ../../data/train_manifest.jsonl: 198269 manifest entries, indexing (no file reads)...
+[data] indexing train_manifest.jsonl: 100%|███████████████████████████████████████████████████████████████████████████████| 198269/198269 [00:25<00:00, 7788.73it/s]
+[data] indexed 198269 samples (skipped: 0 missing opcode file, 0 bad label)
+[data] split sizes: train=158615 val=19826 test=19828
+[balance] train class counts (raw): {1: 90336, 0: 68279}
+[bos] WARNING: vocab has no bos_id. Falling back to pad_id = 0
+[loaded] ./checkpoints/classifier/best.pt
+[monitor] classifier loaded for reconstruction monitoring
+[perf] use_amp=True, num_workers=2
+[ar] teacher_forcing_start=1.0, min=0.7, anneal_epochs=40
+[caps] train_batches=2000 (~48000 samples/epoch), val_tf=50, val_fr=30
+[diag] probe every 1 epoch(s), diagnostic every 5 epochs
+[train] No existing best checkpoint found. Starting from epoch 1.
+[ar] epoch 1: teacher_forcing_ratio = 1.0000
+[vae] epoch 1/80: 100%|█████████████████████████████████████████████████████| 2000/2000 [15:09<00:00,  2.20it/s, kl=3.17, loss=1.92, recon=1.92, tf=1, tok_acc=0.46]
+[val-tf] epoch 1: 100%|█████████████████████████████████████████████████████████████████████████████| 50/50 [00:15<00:00,  3.30it/s, loss=1.54, tf=1, tok_acc=0.553]
+[val-fr] epoch 1: 100%|█████████████████████████████████████████████████████████████████████████████| 30/30 [02:34<00:00,  5.14s/it, loss=3.06, tf=0, tok_acc=0.363]
 
-                        # ----- Focal or normal CE -----
-                        use_focal = bool(t.get("use_focal_loss", False))
-                        gamma = float(t.get("focal_gamma", 2.0))
+=== epoch 1 ===
+  train_loss              : 1.8615
+  train_token_acc         : 0.4862
+  train_tok_acc_benign    : 0.4917
+  train_tok_acc_malicious : 0.4794
+  val_loss                : 1.5429
+  val_token_acc_tf        : 0.5528
+  val_token_acc           : 0.3632
+  teacher_forcing_ratio   : 1.0000
 
-                        if use_focal:
-                            soft_cls_loss = focal_loss(soft_cls_logits, label, weight=cls_class_weights, gamma=gamma)
-                        else:
-                            soft_cls_loss = nn.functional.cross_entropy(soft_cls_logits, label, weight=cls_class_weights)
+  [per-class] tok_acc  B=0.4917  M=0.4794
 
-                        if use_gumbel:
-                            # Curriculum: switch to hard + full gumbel weight after a certain epoch
-                            switch_epoch = int(t.get("gumbel_switch_epoch", 9999))
-                            cur_hard = gumbel_hard if epoch < switch_epoch else True
-                            cur_gumbel_w = gumbel_cls_weight if epoch < switch_epoch else 1.0
+[probe] epoch 1 | free-run tok_acc on probe set = 0.3624
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.121  M_acc=0.914
+[probe] samples flipped by reconstruction: 53/128
 
-                            gumbel_probs = gumbel_softmax_sample(logits, tau=gumbel_tau, hard=cur_hard)
-                            gumbel_cls_logits = classifier_forward_from_probs(classifier, gumbel_probs)
+======================================================================
+[DIAGNOSTIC] epoch 1 | 100 samples
+  overall free-run token acc     : 0.3480
+  pos 0-50 acc                   : 0.4548
+  pos 50-200 acc                 : 0.3334
+  pos 200+ acc                   : 0.3378
+  mean correct prefix length     : 9.1
+  median correct prefix length   : 0.0
+  common-token acc               : 0.3558
+  rare-token acc                 : 0.0455
+  top substitutions (true → pred):
+      3 → 2   (2720)
+      6 → 2   (2718)
+      4 → 2   (1979)
+      8 → 2   (1341)
+      5 → 2   (1194)
+      2 → 3   (1177)
+      18 → 2   (1052)
+      2 → 8   (903)
+  full report saved to: logs\diagnostics\diag_epoch001.json
+======================================================================
 
-                            if use_focal:
-                                gumbel_cls_loss = focal_loss(gumbel_cls_logits, label, weight=cls_class_weights, gamma=gamma)
-                            else:
-                                gumbel_cls_loss = nn.functional.cross_entropy(gumbel_cls_logits, label, weight=cls_class_weights)
+[saved] ./checkpoints\vae_best.pt | epoch=1
+[best] New best val_token_acc (free-running): 0.363237
+[ar] epoch 2: teacher_forcing_ratio = 0.9925
+[vae] epoch 2/80: 100%|█████████████████████████████████████████████████| 2000/2000 [15:07<00:00,  2.20it/s, kl=3.13, loss=1.76, recon=1.76, tf=0.993, tok_acc=0.53]
+[val-tf] epoch 2: 100%|█████████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  8.16it/s, loss=1.38, tf=1, tok_acc=0.585]
+[val-fr] epoch 2: 100%|█████████████████████████████████████████████████████████████████████████████| 30/30 [02:30<00:00,  5.02s/it, loss=2.93, tf=0, tok_acc=0.376]
 
-                            cls_loss = (1.0 - cur_gumbel_w) * soft_cls_loss + cur_gumbel_w * gumbel_cls_loss
-                            cls_logits_for_metrics = gumbel_cls_logits
-                        else:
-                            cls_loss = soft_cls_loss
-                            cls_logits_for_metrics = soft_cls_logits
+=== epoch 2 ===
+  train_loss              : 1.5088
+  train_token_acc         : 0.5511
+  train_tok_acc_benign    : 0.5145
+  train_tok_acc_malicious : 0.5886
+  val_loss                : 1.3751
+  val_token_acc_tf        : 0.5851
+  val_token_acc           : 0.3757
+  teacher_forcing_ratio   : 0.9925
 
-                        loss = loss + cls_weight * cls_loss
-Summary of upgrades
+  [per-class] tok_acc  B=0.5145  M=0.5886
+
+[probe] epoch 2 | free-run tok_acc on probe set = 0.3361
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.276  M_acc=0.900
+[probe] samples flipped by reconstruction: 45/128
+[saved] ./checkpoints\vae_best.pt | epoch=2
+[best] New best val_token_acc (free-running): 0.375667
+[ar] epoch 3: teacher_forcing_ratio = 0.9850
+[vae] epoch 3/80: 100%|██████████████████████████████████████████████████| 2000/2000 [19:20<00:00,  1.72it/s, kl=3.06, loss=1.3, recon=1.3, tf=0.985, tok_acc=0.558]
+[val-tf] epoch 3: 100%|█████████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  8.20it/s, loss=1.28, tf=1, tok_acc=0.602]
+[val-fr] epoch 3: 100%|█████████████████████████████████████████████████████████████████████████████| 30/30 [02:34<00:00,  5.15s/it, loss=2.88, tf=0, tok_acc=0.395]
+
+=== epoch 3 ===
+  train_loss              : 1.4032
+  train_token_acc         : 0.5705
+  train_tok_acc_benign    : 0.5259
+  train_tok_acc_malicious : 0.6176
+  val_loss                : 1.2814
+  val_token_acc_tf        : 0.6024
+  val_token_acc           : 0.3952
+  teacher_forcing_ratio   : 0.9850
+
+  [per-class] tok_acc  B=0.5259  M=0.6176
+
+[probe] epoch 3 | free-run tok_acc on probe set = 0.3538
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.397  M_acc=0.900
+[probe] samples flipped by reconstruction: 42/128
+[saved] ./checkpoints\vae_best.pt | epoch=3
+[best] New best val_token_acc (free-running): 0.395238
+[ar] epoch 4: teacher_forcing_ratio = 0.9775
+[vae] epoch 4/80: 100%|████████████████████████████████████████████████| 2000/2000 [18:58<00:00,  1.76it/s, kl=2.99, loss=1.53, recon=1.53, tf=0.978, tok_acc=0.577]
+[val-tf] epoch 4: 100%|█████████████████████████████████████████████████████████████████████████████| 50/50 [00:05<00:00,  8.38it/s, loss=1.25, tf=1, tok_acc=0.613]
+[val-fr] epoch 4: 100%|█████████████████████████████████████████████████████████████████████████████| 30/30 [02:32<00:00,  5.08s/it, loss=2.98, tf=0, tok_acc=0.398]
+
+=== epoch 4 ===
+  train_loss              : 1.3468
+  train_token_acc         : 0.5802
+  train_tok_acc_benign    : 0.5358
+  train_tok_acc_malicious : 0.6268
+  val_loss                : 1.2459
+  val_token_acc_tf        : 0.6129
+  val_token_acc           : 0.3979
+  teacher_forcing_ratio   : 0.9775
+
+  [per-class] tok_acc  B=0.5358  M=0.6268
+
+[probe] epoch 4 | free-run tok_acc on probe set = 0.3595
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.517  M_acc=0.900
+[probe] samples flipped by reconstruction: 35/128
+[saved] ./checkpoints\vae_best.pt | epoch=4
+[best] New best val_token_acc (free-running): 0.397895
+[ar] epoch 5: teacher_forcing_ratio = 0.9700
+[vae] epoch 5/80: 100%|█████████████████████████████████████████████████| 2000/2000 [18:53<00:00,  1.76it/s, kl=2.99, loss=1.39, recon=1.39, tf=0.97, tok_acc=0.552]
+[val-tf] epoch 5: 100%|█████████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  8.28it/s, loss=1.19, tf=1, tok_acc=0.626]
+[val-fr] epoch 5: 100%|█████████████████████████████████████████████████████████████████████████████| 30/30 [02:34<00:00,  5.14s/it, loss=2.96, tf=0, tok_acc=0.397]
+
+=== epoch 5 ===
+  train_loss              : 1.2959
+  train_token_acc         : 0.5898
+  train_tok_acc_benign    : 0.5419
+  train_tok_acc_malicious : 0.6399
+  val_loss                : 1.1874
+  val_token_acc_tf        : 0.6257
+  val_token_acc           : 0.3968
+  teacher_forcing_ratio   : 0.9700
+
+  [per-class] tok_acc  B=0.5419  M=0.6399
+
+[probe] epoch 5 | free-run tok_acc on probe set = 0.3588
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.672  M_acc=0.857
+[probe] samples flipped by reconstruction: 27/128
+
+======================================================================
+[DIAGNOSTIC] epoch 5 | 100 samples
+  overall free-run token acc     : 0.3505
+  pos 0-50 acc                   : 0.5459
+  pos 50-200 acc                 : 0.4004
+  pos 200+ acc                   : 0.3109
+  mean correct prefix length     : 44.0
+  median correct prefix length   : 1.0
+  common-token acc               : 0.3575
+  rare-token acc                 : 0.0714
+  top substitutions (true → pred):
+      2 → 6   (3073)
+      3 → 2   (2225)
+      4 → 2   (1242)
+      8 → 2   (988)
+      18 → 2   (898)
+      6 → 2   (863)
+      2 → 18   (816)
+      5 → 2   (689)
+  full report saved to: logs\diagnostics\diag_epoch005.json
+======================================================================
+
+[saved] ./checkpoints\vae_epoch5.pt | epoch=5
+[ar] epoch 6: teacher_forcing_ratio = 0.9625
+[vae] epoch 6/80: 100%|████████████████████████████████████████████████| 2000/2000 [19:14<00:00,  1.73it/s, kl=3.02, loss=1.29, recon=1.29, tf=0.963, tok_acc=0.594]
+[val-tf] epoch 6: 100%|█████████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  8.20it/s, loss=1.15, tf=1, tok_acc=0.633]
+[val-fr] epoch 6: 100%|█████████████████████████████████████████████████████████████████████████████| 30/30 [02:31<00:00,  5.07s/it, loss=3.03, tf=0, tok_acc=0.403]
+
+=== epoch 6 ===
+  train_loss              : 1.2739
+  train_token_acc         : 0.5925
+  train_tok_acc_benign    : 0.5442
+  train_tok_acc_malicious : 0.6436
+  val_loss                : 1.1526
+  val_token_acc_tf        : 0.6327
+  val_token_acc           : 0.4034
+  teacher_forcing_ratio   : 0.9625
+
+  [per-class] tok_acc  B=0.5442  M=0.6436
+
+[probe] epoch 6 | free-run tok_acc on probe set = 0.3609
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.517  M_acc=0.957
+[probe] samples flipped by reconstruction: 31/128
+[saved] ./checkpoints\vae_best.pt | epoch=6
+[best] New best val_token_acc (free-running): 0.403368
+[ar] epoch 7: teacher_forcing_ratio = 0.9550
+[vae] epoch 7/80: 100%|████████████████████████████████████████████████| 2000/2000 [18:59<00:00,  1.76it/s, kl=2.85, loss=1.36, recon=1.36, tf=0.955, tok_acc=0.597]
+[val-tf] epoch 7: 100%|█████████████████████████████████████████████████████████████████████████████| 50/50 [00:05<00:00,  8.34it/s, loss=1.12, tf=1, tok_acc=0.643]
+[val-fr] epoch 7: 100%|█████████████████████████████████████████████████████████████████████████████| 30/30 [02:31<00:00,  5.04s/it, loss=2.86, tf=0, tok_acc=0.407]
+
+=== epoch 7 ===
+  train_loss              : 1.2430
+  train_token_acc         : 0.5991
+  train_tok_acc_benign    : 0.5507
+  train_tok_acc_malicious : 0.6505
+  val_loss                : 1.1183
+  val_token_acc_tf        : 0.6432
+  val_token_acc           : 0.4069
+  teacher_forcing_ratio   : 0.9550
+
+  [per-class] tok_acc  B=0.5507  M=0.6505
+
+[probe] epoch 7 | free-run tok_acc on probe set = 0.3682
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.552  M_acc=0.871
+[probe] samples flipped by reconstruction: 33/128
+[saved] ./checkpoints\vae_best.pt | epoch=7
+[best] New best val_token_acc (free-running): 0.406933
+[ar] epoch 8: teacher_forcing_ratio = 0.9475
+[vae] epoch 8/80: 100%|████████████████████████████████████████████████| 2000/2000 [19:02<00:00,  1.75it/s, kl=2.86, loss=1.11, recon=1.11, tf=0.948, tok_acc=0.634]
+[val-tf] epoch 8: 100%|██████████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  8.23it/s, loss=1.1, tf=1, tok_acc=0.649]
+[val-fr] epoch 8: 100%|█████████████████████████████████████████████████████████████████████████████| 30/30 [02:32<00:00,  5.07s/it, loss=2.92, tf=0, tok_acc=0.409]
+
+=== epoch 8 ===
+  train_loss              : 1.2179
+  train_token_acc         : 0.6056
+  train_tok_acc_benign    : 0.5538
+  train_tok_acc_malicious : 0.6592
+  val_loss                : 1.0957
+  val_token_acc_tf        : 0.6488
+  val_token_acc           : 0.4087
+  teacher_forcing_ratio   : 0.9475
+
+  [per-class] tok_acc  B=0.5538  M=0.6592
+
+[probe] epoch 8 | free-run tok_acc on probe set = 0.3708
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.586  M_acc=0.871
+[probe] samples flipped by reconstruction: 33/128
+[saved] ./checkpoints\vae_best.pt | epoch=8
+[best] New best val_token_acc (free-running): 0.408712
+[ar] epoch 9: teacher_forcing_ratio = 0.9400
+[vae] epoch 9/80: 100%|█████████████████████████████████████████████████| 2000/2000 [19:15<00:00,  1.73it/s, kl=2.86, loss=1.29, recon=1.28, tf=0.94, tok_acc=0.607]
+[val-tf] epoch 9: 100%|█████████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  8.14it/s, loss=1.07, tf=1, tok_acc=0.658]
+[val-fr] epoch 9: 100%|█████████████████████████████████████████████████████████████████████████████| 30/30 [02:33<00:00,  5.10s/it, loss=3.05, tf=0, tok_acc=0.405]
+
+=== epoch 9 ===
+  train_loss              : 1.2098
+  train_token_acc         : 0.6091
+  train_tok_acc_benign    : 0.5564
+  train_tok_acc_malicious : 0.6646
+  val_loss                : 1.0693
+  val_token_acc_tf        : 0.6576
+  val_token_acc           : 0.4047
+  teacher_forcing_ratio   : 0.9400
+
+  [per-class] tok_acc  B=0.5564  M=0.6646
+
+[probe] epoch 9 | free-run tok_acc on probe set = 0.3578
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.655  M_acc=0.900
+[probe] samples flipped by reconstruction: 25/128
+[ar] epoch 10: teacher_forcing_ratio = 0.9325
+[vae] epoch 10/80: 100%|███████████████████████████████████████████████| 2000/2000 [19:20<00:00,  1.72it/s, kl=2.8, loss=0.785, recon=0.78, tf=0.932, tok_acc=0.625]
+[val-tf] epoch 10: 100%|████████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  8.10it/s, loss=1.05, tf=1, tok_acc=0.664]
+[val-fr] epoch 10: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:33<00:00,  5.13s/it, loss=2.85, tf=0, tok_acc=0.411]
+
+=== epoch 10 ===
+  train_loss              : 1.1885
+  train_token_acc         : 0.6160
+  train_tok_acc_benign    : 0.5610
+  train_tok_acc_malicious : 0.6736
+  val_loss                : 1.0467
+  val_token_acc_tf        : 0.6636
+  val_token_acc           : 0.4110
+  teacher_forcing_ratio   : 0.9325
+
+  [per-class] tok_acc  B=0.5610  M=0.6736
+
+[probe] epoch 10 | free-run tok_acc on probe set = 0.3606
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.638  M_acc=0.871
+[probe] samples flipped by reconstruction: 28/128
+
+======================================================================
+[DIAGNOSTIC] epoch 10 | 100 samples
+  overall free-run token acc     : 0.3665
+  pos 0-50 acc                   : 0.5872
+  pos 50-200 acc                 : 0.4384
+  pos 200+ acc                   : 0.3173
+  mean correct prefix length     : 45.1
+  median correct prefix length   : 2.0
+  common-token acc               : 0.3736
+  rare-token acc                 : 0.0844
+  top substitutions (true → pred):
+      3 → 2   (2823)
+      6 → 2   (1963)
+      4 → 2   (1644)
+      2 → 6   (1585)
+      2 → 18   (1381)
+      5 → 2   (879)
+      8 → 2   (862)
+      9 → 2   (656)
+  full report saved to: logs\diagnostics\diag_epoch010.json
+======================================================================
+
+[saved] ./checkpoints\vae_best.pt | epoch=10
+[best] New best val_token_acc (free-running): 0.411031
+[saved] ./checkpoints\vae_epoch10.pt | epoch=10
+[ar] epoch 11: teacher_forcing_ratio = 0.9250
+[vae] epoch 11/80: 100%|███████████████████████████████████████████████| 2000/2000 [19:08<00:00,  1.74it/s, kl=2.76, loss=1.15, recon=1.14, tf=0.925, tok_acc=0.689]
+[val-tf] epoch 11: 100%|████████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  8.30it/s, loss=1.03, tf=1, tok_acc=0.669]
+[val-fr] epoch 11: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:33<00:00,  5.10s/it, loss=2.89, tf=0, tok_acc=0.403]
+
+=== epoch 11 ===
+  train_loss              : 1.1689
+  train_token_acc         : 0.6201
+  train_tok_acc_benign    : 0.5628
+  train_tok_acc_malicious : 0.6799
+  val_loss                : 1.0257
+  val_token_acc_tf        : 0.6694
+  val_token_acc           : 0.4032
+  teacher_forcing_ratio   : 0.9250
+
+  [per-class] tok_acc  B=0.5628  M=0.6799
+
+[probe] epoch 11 | free-run tok_acc on probe set = 0.3703
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.690  M_acc=0.900
+[probe] samples flipped by reconstruction: 29/128
+[ar] epoch 12: teacher_forcing_ratio = 0.9175
+[vae] epoch 12/80: 100%|████████████████████████████████████████████████| 2000/2000 [19:00<00:00,  1.75it/s, kl=2.61, loss=1.07, recon=1.07, tf=0.917, tok_acc=0.58]
+[val-tf] epoch 12: 100%|████████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  8.23it/s, loss=1.02, tf=1, tok_acc=0.672]
+[val-fr] epoch 12: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:33<00:00,  5.11s/it, loss=2.81, tf=0, tok_acc=0.414]
+
+=== epoch 12 ===
+  train_loss              : 1.1707
+  train_token_acc         : 0.6210
+  train_tok_acc_benign    : 0.5637
+  train_tok_acc_malicious : 0.6833
+  val_loss                : 1.0215
+  val_token_acc_tf        : 0.6717
+  val_token_acc           : 0.4139
+  teacher_forcing_ratio   : 0.9175
+
+  [per-class] tok_acc  B=0.5637  M=0.6833
+
+[probe] epoch 12 | free-run tok_acc on probe set = 0.3729
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.586  M_acc=0.886
+[probe] samples flipped by reconstruction: 30/128
+[saved] ./checkpoints\vae_best.pt | epoch=12
+[best] New best val_token_acc (free-running): 0.413877
+[ar] epoch 13: teacher_forcing_ratio = 0.9100
+[vae] epoch 13/80: 100%|█████████████████████████████████████████████████| 2000/2000 [19:11<00:00,  1.74it/s, kl=2.83, loss=1.41, recon=1.4, tf=0.91, tok_acc=0.624]
+[val-tf] epoch 13: 100%|███████████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  8.09it/s, loss=1, tf=1, tok_acc=0.678]
+[val-fr] epoch 13: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:34<00:00,  5.14s/it, loss=3.05, tf=0, tok_acc=0.398]
+
+=== epoch 13 ===
+  train_loss              : 1.1525
+  train_token_acc         : 0.6256
+  train_tok_acc_benign    : 0.5654
+  train_tok_acc_malicious : 0.6884
+  val_loss                : 1.0039
+  val_token_acc_tf        : 0.6782
+  val_token_acc           : 0.3978
+  teacher_forcing_ratio   : 0.9100
+
+  [per-class] tok_acc  B=0.5654  M=0.6884
+
+[probe] epoch 13 | free-run tok_acc on probe set = 0.3470
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.603  M_acc=0.914
+[probe] samples flipped by reconstruction: 29/128
+[ar] epoch 14: teacher_forcing_ratio = 0.9025
+[vae] epoch 14/80: 100%|██████████████████████████████████████████████| 2000/2000 [19:28<00:00,  1.71it/s, kl=2.72, loss=0.974, recon=0.968, tf=0.902, tok_acc=0.66]
+[val-tf] epoch 14: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  8.09it/s, loss=0.989, tf=1, tok_acc=0.681]
+[val-fr] epoch 14: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:32<00:00,  5.09s/it, loss=2.94, tf=0, tok_acc=0.404]
+
+=== epoch 14 ===
+  train_loss              : 1.1459
+  train_token_acc         : 0.6295
+  train_tok_acc_benign    : 0.5690
+  train_tok_acc_malicious : 0.6930
+  val_loss                : 0.9895
+  val_token_acc_tf        : 0.6806
+  val_token_acc           : 0.4037
+  teacher_forcing_ratio   : 0.9025
+
+  [per-class] tok_acc  B=0.5690  M=0.6930
+
+[probe] epoch 14 | free-run tok_acc on probe set = 0.3633
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.569  M_acc=0.886
+[probe] samples flipped by reconstruction: 33/128
+[ar] epoch 15: teacher_forcing_ratio = 0.8950
+[vae] epoch 15/80: 100%|███████████████████████████████████████████████| 2000/2000 [19:20<00:00,  1.72it/s, kl=2.79, loss=1.23, recon=1.22, tf=0.895, tok_acc=0.623]
+[val-tf] epoch 15: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  8.08it/s, loss=0.974, tf=1, tok_acc=0.687]
+[val-fr] epoch 15: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:33<00:00,  5.13s/it, loss=2.96, tf=0, tok_acc=0.401]
+
+=== epoch 15 ===
+  train_loss              : 1.1457
+  train_token_acc         : 0.6281
+  train_tok_acc_benign    : 0.5681
+  train_tok_acc_malicious : 0.6917
+  val_loss                : 0.9743
+  val_token_acc_tf        : 0.6868
+  val_token_acc           : 0.4009
+  teacher_forcing_ratio   : 0.8950
+
+  [per-class] tok_acc  B=0.5681  M=0.6917
+
+[probe] epoch 15 | free-run tok_acc on probe set = 0.3606
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.741  M_acc=0.843
+[probe] samples flipped by reconstruction: 26/128
+
+======================================================================
+[DIAGNOSTIC] epoch 15 | 100 samples
+  overall free-run token acc     : 0.3642
+  pos 0-50 acc                   : 0.6034
+  pos 50-200 acc                 : 0.4018
+  pos 200+ acc                   : 0.3221
+  mean correct prefix length     : 47.2
+  median correct prefix length   : 3.0
+  common-token acc               : 0.3713
+  rare-token acc                 : 0.0779
+  top substitutions (true → pred):
+      2 → 6   (2363)
+      3 → 2   (2018)
+      4 → 2   (1120)
+      6 → 2   (1033)
+      8 → 2   (953)
+      2 → 18   (752)
+      5 → 2   (542)
+      4 → 6   (514)
+  full report saved to: logs\diagnostics\diag_epoch015.json
+======================================================================
+
+[saved] ./checkpoints\vae_epoch15.pt | epoch=15
+[ar] epoch 16: teacher_forcing_ratio = 0.8875
+[vae] epoch 16/80: 100%|███████████████████████████████████████████████| 2000/2000 [19:29<00:00,  1.71it/s, kl=2.69, loss=1.18, recon=1.17, tf=0.887, tok_acc=0.652]
+[val-tf] epoch 16: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  8.03it/s, loss=0.977, tf=1, tok_acc=0.688]
+[val-fr] epoch 16: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:34<00:00,  5.16s/it, loss=2.84, tf=0, tok_acc=0.414]
+
+=== epoch 16 ===
+  train_loss              : 1.1372
+  train_token_acc         : 0.6306
+  train_tok_acc_benign    : 0.5684
+  train_tok_acc_malicious : 0.6968
+  val_loss                : 0.9771
+  val_token_acc_tf        : 0.6879
+  val_token_acc           : 0.4139
+  teacher_forcing_ratio   : 0.8875
+
+  [per-class] tok_acc  B=0.5684  M=0.6968
+
+[probe] epoch 16 | free-run tok_acc on probe set = 0.3818
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.724  M_acc=0.871
+[probe] samples flipped by reconstruction: 23/128
+[saved] ./checkpoints\vae_best.pt | epoch=16
+[best] New best val_token_acc (free-running): 0.413936
+[ar] epoch 17: teacher_forcing_ratio = 0.8800
+[vae] epoch 17/80: 100%|██████████████████████████████████████████████| 2000/2000 [32:05<00:00,  1.04it/s, kl=2.76, loss=0.996, recon=0.988, tf=0.88, tok_acc=0.691]
+[val-tf] epoch 17: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  7.62it/s, loss=0.967, tf=1, tok_acc=0.689]
+[val-fr] epoch 17: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:33<00:00,  5.10s/it, loss=2.89, tf=0, tok_acc=0.404]
+
+=== epoch 17 ===
+  train_loss              : 1.1293
+  train_token_acc         : 0.6337
+  train_tok_acc_benign    : 0.5715
+  train_tok_acc_malicious : 0.6987
+  val_loss                : 0.9666
+  val_token_acc_tf        : 0.6893
+  val_token_acc           : 0.4037
+  teacher_forcing_ratio   : 0.8800
+
+  [per-class] tok_acc  B=0.5715  M=0.6987
+
+[probe] epoch 17 | free-run tok_acc on probe set = 0.3536
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.759  M_acc=0.871
+[probe] samples flipped by reconstruction: 27/128
+[ar] epoch 18: teacher_forcing_ratio = 0.8725
+[vae] epoch 18/80: 100%|█████████████████████████████████████████████| 2000/2000 [37:51<00:00,  1.14s/it, kl=2.57, loss=0.993, recon=0.985, tf=0.873, tok_acc=0.669]
+[val-tf] epoch 18: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  7.20it/s, loss=0.954, tf=1, tok_acc=0.694]
+[val-fr] epoch 18: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:34<00:00,  5.15s/it, loss=2.92, tf=0, tok_acc=0.411]
+
+=== epoch 18 ===
+  train_loss              : 1.1246
+  train_token_acc         : 0.6346
+  train_tok_acc_benign    : 0.5741
+  train_tok_acc_malicious : 0.6985
+  val_loss                : 0.9539
+  val_token_acc_tf        : 0.6944
+  val_token_acc           : 0.4109
+  teacher_forcing_ratio   : 0.8725
+
+  [per-class] tok_acc  B=0.5741  M=0.6985
+
+[probe] epoch 18 | free-run tok_acc on probe set = 0.3631
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.741  M_acc=0.857
+[probe] samples flipped by reconstruction: 27/128
+[ar] epoch 19: teacher_forcing_ratio = 0.8650
+[vae] epoch 19/80: 100%|███████████████████████████████████████████████| 2000/2000 [37:42<00:00,  1.13s/it, kl=2.68, loss=1.29, recon=1.28, tf=0.865, tok_acc=0.564]
+[val-tf] epoch 19: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:05<00:00,  8.60it/s, loss=0.942, tf=1, tok_acc=0.697]
+[val-fr] epoch 19: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:30<00:00,  5.01s/it, loss=2.86, tf=0, tok_acc=0.408]
+
+=== epoch 19 ===
+  train_loss              : 1.1219
+  train_token_acc         : 0.6357
+  train_tok_acc_benign    : 0.5711
+  train_tok_acc_malicious : 0.7048
+  val_loss                : 0.9420
+  val_token_acc_tf        : 0.6966
+  val_token_acc           : 0.4083
+  teacher_forcing_ratio   : 0.8650
+
+  [per-class] tok_acc  B=0.5711  M=0.7048
+
+[probe] epoch 19 | free-run tok_acc on probe set = 0.3507
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.655  M_acc=0.814
+[probe] samples flipped by reconstruction: 35/128
+[ar] epoch 20: teacher_forcing_ratio = 0.8575
+[vae] epoch 20/80: 100%|█████████████████████████████████████████████████| 2000/2000 [37:36<00:00,  1.13s/it, kl=2.73, loss=1.3, recon=1.29, tf=0.857, tok_acc=0.58]
+[val-tf] epoch 20: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  7.94it/s, loss=0.942, tf=1, tok_acc=0.699]
+[val-fr] epoch 20: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:33<00:00,  5.11s/it, loss=2.94, tf=0, tok_acc=0.418]
+
+=== epoch 20 ===
+  train_loss              : 1.1186
+  train_token_acc         : 0.6354
+  train_tok_acc_benign    : 0.5733
+  train_tok_acc_malicious : 0.7008
+  val_loss                : 0.9417
+  val_token_acc_tf        : 0.6986
+  val_token_acc           : 0.4180
+  teacher_forcing_ratio   : 0.8575
+
+  [per-class] tok_acc  B=0.5733  M=0.7008
+
+[probe] epoch 20 | free-run tok_acc on probe set = 0.3683
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.638  M_acc=0.843
+[probe] samples flipped by reconstruction: 32/128
+
+======================================================================
+[DIAGNOSTIC] epoch 20 | 100 samples
+  overall free-run token acc     : 0.3733
+  pos 0-50 acc                   : 0.6165
+  pos 50-200 acc                 : 0.4425
+  pos 200+ acc                   : 0.3219
+  mean correct prefix length     : 52.8
+  median correct prefix length   : 3.0
+  common-token acc               : 0.3802
+  rare-token acc                 : 0.1039
+  top substitutions (true → pred):
+      2 → 6   (2524)
+      3 → 2   (1655)
+      6 → 2   (1551)
+      4 → 2   (1094)
+      2 → 3   (872)
+      2 → 18   (851)
+      8 → 2   (710)
+      18 → 2   (675)
+  full report saved to: logs\diagnostics\diag_epoch020.json
+======================================================================
+
+[saved] ./checkpoints\vae_best.pt | epoch=20
+[best] New best val_token_acc (free-running): 0.418039
+[saved] ./checkpoints\vae_epoch20.pt | epoch=20
+[ar] epoch 21: teacher_forcing_ratio = 0.8500
+[vae] epoch 21/80: 100%|███████████████████████████████████████████████| 2000/2000 [37:36<00:00,  1.13s/it, kl=2.7, loss=0.897, recon=0.887, tf=0.85, tok_acc=0.758]
+[val-tf] epoch 21: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  7.40it/s, loss=0.932, tf=1, tok_acc=0.699]
+[val-fr] epoch 21: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:32<00:00,  5.09s/it, loss=2.77, tf=0, tok_acc=0.409]
+
+=== epoch 21 ===
+  train_loss              : 1.1092
+  train_token_acc         : 0.6389
+  train_tok_acc_benign    : 0.5737
+  train_tok_acc_malicious : 0.7082
+  val_loss                : 0.9319
+  val_token_acc_tf        : 0.6988
+  val_token_acc           : 0.4089
+  teacher_forcing_ratio   : 0.8500
+
+  [per-class] tok_acc  B=0.5737  M=0.7082
+
+[probe] epoch 21 | free-run tok_acc on probe set = 0.3665
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.741  M_acc=0.886
+[probe] samples flipped by reconstruction: 25/128
+[ar] epoch 22: teacher_forcing_ratio = 0.8425
+[vae] epoch 22/80: 100%|█████████████████████████████████████████████| 2000/2000 [37:43<00:00,  1.13s/it, kl=2.48, loss=0.878, recon=0.869, tf=0.843, tok_acc=0.658]
+[val-tf] epoch 22: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  7.34it/s, loss=0.932, tf=1, tok_acc=0.701]
+[val-fr] epoch 22: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:36<00:00,  5.21s/it, loss=2.82, tf=0, tok_acc=0.412]
+
+=== epoch 22 ===
+  train_loss              : 1.1023
+  train_token_acc         : 0.6393
+  train_tok_acc_benign    : 0.5727
+  train_tok_acc_malicious : 0.7095
+  val_loss                : 0.9319
+  val_token_acc_tf        : 0.7010
+  val_token_acc           : 0.4118
+  teacher_forcing_ratio   : 0.8425
+
+  [per-class] tok_acc  B=0.5727  M=0.7095
+
+[probe] epoch 22 | free-run tok_acc on probe set = 0.3601
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.672  M_acc=0.886
+[probe] samples flipped by reconstruction: 27/128
+[ar] epoch 23: teacher_forcing_ratio = 0.8350
+[vae] epoch 23/80: 100%|█████████████████████████████████████████████| 2000/2000 [37:38<00:00,  1.13s/it, kl=2.41, loss=0.963, recon=0.953, tf=0.835, tok_acc=0.766]
+[val-tf] epoch 23: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  7.78it/s, loss=0.922, tf=1, tok_acc=0.703]
+[val-fr] epoch 23: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:32<00:00,  5.09s/it, loss=2.85, tf=0, tok_acc=0.406]
+
+=== epoch 23 ===
+  train_loss              : 1.1117
+  train_token_acc         : 0.6383
+  train_tok_acc_benign    : 0.5743
+  train_tok_acc_malicious : 0.7064
+  val_loss                : 0.9221
+  val_token_acc_tf        : 0.7026
+  val_token_acc           : 0.4059
+  teacher_forcing_ratio   : 0.8350
+
+  [per-class] tok_acc  B=0.5743  M=0.7064
+
+[probe] epoch 23 | free-run tok_acc on probe set = 0.3451
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.690  M_acc=0.871
+[probe] samples flipped by reconstruction: 27/128
+[ar] epoch 24: teacher_forcing_ratio = 0.8275
+[vae] epoch 24/80: 100%|█████████████████████████████████████████████| 2000/2000 [37:47<00:00,  1.13s/it, kl=2.38, loss=0.959, recon=0.949, tf=0.828, tok_acc=0.589]
+[val-tf] epoch 24: 100%|████████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  7.58it/s, loss=0.92, tf=1, tok_acc=0.704]
+[val-fr] epoch 24: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:32<00:00,  5.08s/it, loss=2.84, tf=0, tok_acc=0.409]
+
+=== epoch 24 ===
+  train_loss              : 1.1026
+  train_token_acc         : 0.6393
+  train_tok_acc_benign    : 0.5735
+  train_tok_acc_malicious : 0.7090
+  val_loss                : 0.9202
+  val_token_acc_tf        : 0.7045
+  val_token_acc           : 0.4088
+  teacher_forcing_ratio   : 0.8275
+
+  [per-class] tok_acc  B=0.5735  M=0.7090
+
+[probe] epoch 24 | free-run tok_acc on probe set = 0.3597
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.690  M_acc=0.857
+[probe] samples flipped by reconstruction: 26/128
+[ar] epoch 25: teacher_forcing_ratio = 0.8200
+[vae] epoch 25/80: 100%|████████████████████████████████████████████████| 2000/2000 [37:48<00:00,  1.13s/it, kl=2.58, loss=1.19, recon=1.18, tf=0.82, tok_acc=0.599]
+[val-tf] epoch 25: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  7.52it/s, loss=0.916, tf=1, tok_acc=0.706]
+[val-fr] epoch 25: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:32<00:00,  5.07s/it, loss=2.87, tf=0, tok_acc=0.413]
+
+=== epoch 25 ===
+  train_loss              : 1.1063
+  train_token_acc         : 0.6402
+  train_tok_acc_benign    : 0.5722
+  train_tok_acc_malicious : 0.7119
+  val_loss                : 0.9165
+  val_token_acc_tf        : 0.7058
+  val_token_acc           : 0.4126
+  teacher_forcing_ratio   : 0.8200
+
+  [per-class] tok_acc  B=0.5722  M=0.7119
+
+[probe] epoch 25 | free-run tok_acc on probe set = 0.3659
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.621  M_acc=0.886
+[probe] samples flipped by reconstruction: 32/128
+
+======================================================================
+[DIAGNOSTIC] epoch 25 | 100 samples
+  overall free-run token acc     : 0.3724
+  pos 0-50 acc                   : 0.6163
+  pos 50-200 acc                 : 0.4005
+  pos 200+ acc                   : 0.3322
+  mean correct prefix length     : 50.6
+  median correct prefix length   : 4.0
+  common-token acc               : 0.3794
+  rare-token acc                 : 0.0909
+  top substitutions (true → pred):
+      2 → 6   (3057)
+      3 → 2   (1885)
+      4 → 2   (1184)
+      6 → 2   (1107)
+      8 → 2   (1004)
+      2 → 3   (728)
+      18 → 2   (705)
+      4 → 6   (693)
+  full report saved to: logs\diagnostics\diag_epoch025.json
+======================================================================
+
+[saved] ./checkpoints\vae_epoch25.pt | epoch=25
+[ar] epoch 26: teacher_forcing_ratio = 0.8125
+[vae] epoch 26/80: 100%|███████████████████████████████████████████████| 2000/2000 [38:07<00:00,  1.14s/it, kl=2.48, loss=1.03, recon=1.02, tf=0.812, tok_acc=0.671]
+[val-tf] epoch 26: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  7.30it/s, loss=0.912, tf=1, tok_acc=0.706]
+[val-fr] epoch 26: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:33<00:00,  5.12s/it, loss=2.76, tf=0, tok_acc=0.413]
+
+=== epoch 26 ===
+  train_loss              : 1.1012
+  train_token_acc         : 0.6408
+  train_tok_acc_benign    : 0.5727
+  train_tok_acc_malicious : 0.7139
+  val_loss                : 0.9121
+  val_token_acc_tf        : 0.7064
+  val_token_acc           : 0.4135
+  teacher_forcing_ratio   : 0.8125
+
+  [per-class] tok_acc  B=0.5727  M=0.7139
+
+[probe] epoch 26 | free-run tok_acc on probe set = 0.3733
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.672  M_acc=0.929
+[probe] samples flipped by reconstruction: 26/128
+[ar] epoch 27: teacher_forcing_ratio = 0.8050
+[vae] epoch 27/80: 100%|████████████████████████████████████████████████| 2000/2000 [37:56<00:00,  1.14s/it, kl=2.5, loss=1.19, recon=1.18, tf=0.805, tok_acc=0.633]
+[val-tf] epoch 27: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  7.28it/s, loss=0.911, tf=1, tok_acc=0.706]
+[val-fr] epoch 27: 100%|█████████████████████████████████████████████████████████████████████████████| 30/30 [02:33<00:00,  5.12s/it, loss=2.77, tf=0, tok_acc=0.42]
+
+=== epoch 27 ===
+  train_loss              : 1.0993
+  train_token_acc         : 0.6427
+  train_tok_acc_benign    : 0.5778
+  train_tok_acc_malicious : 0.7113
+  val_loss                : 0.9113
+  val_token_acc_tf        : 0.7058
+  val_token_acc           : 0.4198
+  teacher_forcing_ratio   : 0.8050
+
+  [per-class] tok_acc  B=0.5778  M=0.7113
+
+[probe] epoch 27 | free-run tok_acc on probe set = 0.3843
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.724  M_acc=0.929
+[probe] samples flipped by reconstruction: 23/128
+[saved] ./checkpoints\vae_best.pt | epoch=27
+[best] New best val_token_acc (free-running): 0.419799
+[ar] epoch 28: teacher_forcing_ratio = 0.7975
+[vae] epoch 28/80: 100%|█████████████████████████████████████████████| 2000/2000 [37:37<00:00,  1.13s/it, kl=2.31, loss=0.978, recon=0.967, tf=0.797, tok_acc=0.625]
+[val-tf] epoch 28: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:05<00:00,  8.42it/s, loss=0.906, tf=1, tok_acc=0.709]
+[val-fr] epoch 28: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:31<00:00,  5.06s/it, loss=2.77, tf=0, tok_acc=0.427]
+
+=== epoch 28 ===
+  train_loss              : 1.0918
+  train_token_acc         : 0.6427
+  train_tok_acc_benign    : 0.5755
+  train_tok_acc_malicious : 0.7137
+  val_loss                : 0.9057
+  val_token_acc_tf        : 0.7089
+  val_token_acc           : 0.4270
+  teacher_forcing_ratio   : 0.7975
+
+  [per-class] tok_acc  B=0.5755  M=0.7137
+
+[probe] epoch 28 | free-run tok_acc on probe set = 0.3748
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.672  M_acc=0.886
+[probe] samples flipped by reconstruction: 29/128
+[saved] ./checkpoints\vae_best.pt | epoch=28
+[best] New best val_token_acc (free-running): 0.426971
+[ar] epoch 29: teacher_forcing_ratio = 0.7900
+[vae] epoch 29/80: 100%|████████████████████████████████████████████████| 2000/2000 [37:55<00:00,  1.14s/it, kl=2.51, loss=1.06, recon=1.05, tf=0.79, tok_acc=0.704]
+[val-tf] epoch 29: 100%|████████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  7.23it/s, loss=0.901, tf=1, tok_acc=0.71]
+[val-fr] epoch 29: 100%|█████████████████████████████████████████████████████████████████████████████| 30/30 [02:33<00:00,  5.12s/it, loss=2.79, tf=0, tok_acc=0.42]
+
+=== epoch 29 ===
+  train_loss              : 1.0995
+  train_token_acc         : 0.6422
+  train_tok_acc_benign    : 0.5747
+  train_tok_acc_malicious : 0.7140
+  val_loss                : 0.9006
+  val_token_acc_tf        : 0.7098
+  val_token_acc           : 0.4196
+  teacher_forcing_ratio   : 0.7900
+
+  [per-class] tok_acc  B=0.5747  M=0.7140
+
+[probe] epoch 29 | free-run tok_acc on probe set = 0.3730
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.724  M_acc=0.900
+[probe] samples flipped by reconstruction: 23/128
+[ar] epoch 30: teacher_forcing_ratio = 0.7825
+[vae] epoch 30/80: 100%|███████████████████████████████████████████████| 2000/2000 [37:49<00:00,  1.13s/it, kl=2.37, loss=1.13, recon=1.12, tf=0.782, tok_acc=0.625]
+[val-tf] epoch 30: 100%|███████████████████████████████████████████████████████████████████████████| 50/50 [00:06<00:00,  7.57it/s, loss=0.906, tf=1, tok_acc=0.707]
+[val-fr] epoch 30: 100%|████████████████████████████████████████████████████████████████████████████| 30/30 [02:33<00:00,  5.12s/it, loss=2.76, tf=0, tok_acc=0.415]
+
+=== epoch 30 ===
+  train_loss              : 1.0960
+  train_token_acc         : 0.6434
+  train_tok_acc_benign    : 0.5744
+  train_tok_acc_malicious : 0.7155
+  val_loss                : 0.9061
+  val_token_acc_tf        : 0.7066
+  val_token_acc           : 0.4155
+  teacher_forcing_ratio   : 0.7825
+
+  [per-class] tok_acc  B=0.5744  M=0.7155
+
+[probe] epoch 30 | free-run tok_acc on probe set = 0.3631
+[probe] classifier on RECONSTRUCTED samples:  B_acc=0.690  M_acc=0.857
+[probe] samples flipped by reconstruction: 26/128
+
+======================================================================
+[DIAGNOSTIC] epoch 30 | 100 samples
+  overall free-run token acc     : 0.3622
+  pos 0-50 acc                   : 0.6088
+  pos 50-200 acc                 : 0.4246
+  pos 200+ acc                   : 0.3123
+  mean correct prefix length     : 52.5
+  median correct prefix length   : 3.0
+  common-token acc               : 0.3686
+  rare-token acc                 : 0.0909
+  top substitutions (true → pred):
+      2 → 6   (3270)
+      3 → 2   (1927)
+      6 → 2   (1300)
+      2 → 18   (1147)
+      4 → 2   (1084)
+      8 → 2   (791)
+      4 → 6   (727)
+      5 → 6   (590)
+  full report saved to: logs\diagnostics\diag_epoch030.json
+======================================================================
+
+[saved] ./checkpoints\vae_epoch30.pt | epoch=30
+[ar] epoch 31: teacher_forcing_ratio = 0.7750
