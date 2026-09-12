@@ -1,44 +1,29 @@
-# =============================================================================
-# Inference Pipeline (Stage 5) -- Config
-# Chains: opcode sequence -> perturb -> classify (no purification, baseline)
-#         -> VAE encode -> [optional diffusion] purify -> VAE decode
-#         -> classify again -> YOUR frozen classifier.
-# All three models are trained separately (see classifier_config.yaml,
-# vae_config.yaml, diffusion_config.yaml) and only composed here.
-# =============================================================================
 data:
+  use_hf_streaming: true
+  hf_repo_id: "HemaTheHema/D-mop"
+  hf_manifest_files:
+    - test_manifest.jsonl
+  clean_hf_category: normal_test
+
   manifest_paths:
-    - D:/Knights/test/manifest.jsonl
+    - /home/ibrahem/.cache/huggingface/hub/datasets--HemaTheHema--D-mop/snapshots/5ec9be90ad63072f5f65524d9518e1754cb4ff08/test_manifest.jsonl
 
-  use_hf_streaming: false
+  # Leave null for BMOP (HF). Uncomment one line for local attacks:
+  # perturbed_opcode_dir: ./black_box_attacked_datasets/GA_test
+  # perturbed_opcode_dir: ./black_box_attacked_datasets/RL_test
+  # perturbed_opcode_dir: ./black_box_attacked_datasets/random_swap_test
 
-  # Clean / benign-and-malicious-but-unattacked opcode sequences.
-  clean_opcode_dir: D:/Knights/test/normal_test
+  perturbed_hf_category: BMOP_test2
 
-  # Pre-generated ATTACKED opcode sequences, paired to clean_opcode_dir by
-  # sha256 (both read the same manifest above). Since this is now set,
-  # inference.py's use_pregenerated_perturbed check is True, so the
-  # `perturbation` section below is fully inert -- no on-the-fly
-  # random_swap will run; every "perturbed" sample is your real attack data.
-  perturbed_opcode_dir: D:/Knights/test/BMOP_test2
-
+  cache_dir: ./hf_cache
+  cache_max_gb: 8.0
   vocab_path: ./artifacts/opcode_vocab.json
   max_seq_len: 1000
   min_seq_len: 3
-  lazy_loading: true
-
-  # inference.py's force_test_split() overrides these to
-  # train=0 / val=0 / test=1 unconditionally, so 100% of the manifest is
-  # used for inference regardless of what's written here. Set explicitly
-  # anyway so the file documents the actual intent (no split, use it all).
-  train_split: 0.0
-  val_split: 0.0
-  test_split: 1.0
-  split_seed: 42
 
 classifier:
-  source_dir: D:/Knights/D-MOP/cnn_lstm_pipeline/src
-  config_path: ./configs/classifier_config.yaml   # your existing config, unmodified
+  source_dir: /home/ibrahem/projects/D-MOP/cnn_lstm_pipeline/src
+  config_path: ./configs/classifier_config.yaml
   model_class: classifier_model.CNNLSTMClassifier
   checkpoint_path: ./checkpoints/classifier/best.pt
 
@@ -49,20 +34,19 @@ vae:
 diffusion:
   config_path: ./configs/diffusion_config.yaml
   checkpoint_path: ./checkpoints/diffusion_best.pt
-  purify_steps: 40          # overrides diffusion_config.yaml's default if set
+  purify_steps: 40
 
-# Which purification technique produces `pred_purified`, always compared
-# against `pred_perturbed` (no purification) in the results/summary.
-#   vae_only      -> VAE encode/decode only, diffusion checkpoint not loaded
-#   vae_diffusion -> VAE encode -> diffusion purify -> VAE decode (full pipeline)
 purification:
-  method: vae_diffusion     # vae_only | vae_diffusion
-                             # override per-run with --purification-method
+  method: vae_only
+
+  # Confidence gate: choose purified vs classifier-only per sample
+  use_confidence_gate: true
+  # Accept purified "malicious" only if confidence >= this
+  gate_purified_mal_min_conf: 0.90
+  # Keep original benign only if its confidence >= this
+  gate_perturbed_benign_min_conf: 0.95
 
 perturbation:
-  # INERT: data.perturbed_opcode_dir is set above, so
-  # use_pregenerated_perturbed is True and inference.py never reaches this
-  # fallback. Kept only in case perturbed_opcode_dir is ever unset again.
   method: random_swap
   n_swaps: 5
   seed: 123
@@ -72,4 +56,4 @@ output:
   save_purified_opcode_records: true
   purified_records_dir: ./logs/purified_opcode_json
 
-device: cuda                # cuda | cpu | auto
+device: cuda

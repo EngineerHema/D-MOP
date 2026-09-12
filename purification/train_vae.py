@@ -45,7 +45,7 @@ from hf_stream import ShardLocalBatchSampler, ShardLocalEvalBatchSampler
 CLASSES = (0, 1)  # 0 = benign, 1 = malicious
 
 # ---- speed caps ----
-MAX_TRAIN_BATCHES = 2000
+MAX_TRAIN_BATCHES = 5000
 VAL_TF_MAX_BATCHES = 50
 VAL_FR_MAX_BATCHES = 30
 TEST_FR_MAX_BATCHES = 50

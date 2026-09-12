@@ -1,0 +1,95 @@
+# =============================================================================
+# Opcode VAE (Stage 4a) -- full config
+# Target: hard-val benign >= 0.70 AND hard-val malicious >= 0.70
+# =============================================================================
+
+data:
+  cache_max_gb: null
+  shards_in_flight: 5
+  use_hf_streaming: true
+  hf_repo_id: HemaTheHema/D-mop
+  hf_manifest_files:
+    - train_manifest.jsonl
+  hf_opcode_categories:
+    - opcode
+  cache_dir: ./hf_cache
+  vocab_path: ./artifacts/opcode_vocab.json
+  max_seq_len: 1000
+  min_seq_len: 3
+  lazy_loading: true
+  train_split: 0.8
+  val_split: 0.1
+  test_split: 0.1
+  split_seed: 42
+
+model:
+  embedding_dim: 128
+  encoder_cnn_channels: [128, 128, 128]
+  encoder_cnn_kernel_sizes: [3, 5, 7]
+  encoder_dropout: 0.3
+  latent_dim: 96
+  decoder_rnn_hidden_size: 320
+  decoder_rnn_num_layers: 1
+  decoder_dropout: 0.3
+
+training:
+  use_amp: true
+  hard_cls_diag_every_n_steps: 10
+  batch_size: 64
+  num_epochs: 60
+  learning_rate: 0.00025
+  weight_decay: 0.00001
+  optimizer: adam
+  lr_scheduler: reduce_on_plateau
+  lr_patience: 3
+  lr_factor: 0.5
+  early_stopping_patience: 15
+  early_stopping_metric: val_hard_cls
+  grad_clip_norm: 5.0
+
+  # Classifier schedule
+  use_classifier_loss: true
+  cls_warmup_epochs: 10
+  cls_weight: 8.0
+  cls_weight_anneal_epochs: 5
+  cls_weight_after_switch: 6.0
+  cls_class_weights: [10, 6]
+  recon_class_weights: [8, 8]
+
+  use_focal_loss: true
+  focal_gamma: 2.0
+
+  input_noise_prob: 0.12
+
+  # Gumbel curriculum
+  use_gumbel: true
+  gumbel_hard: false
+  gumbel_tau_start: 1.0
+  gumbel_tau_min: 0.5
+  gumbel_anneal_epochs: 25
+  gumbel_cls_weight: 0.5
+  gumbel_switch_epoch: 10
+  # At epoch >= gumbel_switch_epoch the code must set:
+  #   gumbel_hard = true
+  #   gumbel_cls_weight = 1.0
+  #   cls_weight = cls_weight_after_switch  (6.0)
+
+  kl_weight: 0.005
+  kl_anneal_epochs: 15
+
+  device: cuda
+  seed: 42
+  num_workers: 4
+
+  checkpoint_dir: ./checkpoints
+  log_dir: ./logs
+
+logging:
+  log_every_n_steps: 50
+  save_every_n_epochs: 5
+
+classifier:
+  source_dir: /home/ibrahem/projects/D-MOP/cnn_lstm_pipeline/src
+  config_path: ./configs/classifier_config.yaml
+  model_class: classifier_model.CNNLSTMClassifier
+  checkpoint_path: ./checkpoints/classifier/best.pt

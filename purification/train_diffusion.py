@@ -1,77 +1,8 @@
 """
-Train the diffusion purifier on latents from a FROZEN, already-trained VAE.
-All hyperparameters/paths come from configs/diffusion_config.yaml.
+Train diffusion purifier on frozen VAE latents.
 
 Usage:
-    python train_diffusion.py --config configs/diffusion_config.yaml
-
-TRAINING SIGNAL -- now TWO components:
-
-  1. Noise-MSE (unchanged core DDPM objective, still attack-agnostic):
-       frozen VAE encodes clean x -> z0 (no grad)
-       forward diffusion (q_sample) adds random-timestep noise -> z_t, noise
-       DiffusionPurifier predicts the noise given (z_t, t) -> noise_pred
-       loss_noise = MSE(noise_pred, noise)
-
-  2. Classifier-guided loss (NEW, optional via training.use_classifier_loss):
-       Using the standard DDPM closed-form one-step estimate,
-           z0_hat = (z_t - sqrt(1-a_bar_t) * noise_pred) / sqrt(a_bar_t)
-       z0_hat is decoded through the FROZEN VAE decoder -> softmax probs
-       -> differentiable forward through the FROZEN classifier -> cls_loss.
-       This directly optimizes "does purifying this latent, even under
-       attack, land on the correct classifier verdict" -- which noise-MSE
-       alone has no way to know or optimize for.
-
-       Trained on BOTH clean latents AND on-the-fly perturbed latents (see
-       training.train_on_perturbed), so the model is explicitly pushed
-       toward correct classification under attack, not just toward
-       reproducing whatever the VAE originally encoded (clean OR perturbed
-       samples reconstruct to the SAME correct label).
-
-       NOTE: the on-the-fly perturbation here is a token-level random-swap
-       proxy (mirrors data.perturb_sequence's logic, but operates directly
-       on already-encoded id tensors since the DataLoader only yields ids,
-       not raw mnemonics). It is NOT the real BMOP attack used to build
-       your evaluation set. If you have real perturbed opcode files for
-       the TRAINING split (paired by sha256, same idea as
-       inference.py's clean/perturbed pairing), swapping those in instead
-       of the synthetic proxy would be a stronger signal.
-
-CAVEAT -- alphas_cumprod source: the closed-form z0_hat estimate above
-requires the exact noise schedule (alphas_cumprod) DiffusionPurifier uses
-internally. This file first tries to read it directly off the `diffusion`
-object (several common attribute names); if none exist, it recomputes the
-schedule locally from cfg.model (beta_start/beta_end/beta_schedule/
-num_timesteps) and prints a loud warning. VERIFY THIS AGAINST models.py --
-if the recomputed schedule doesn't exactly match what q_sample() uses
-internally, the classifier-loss gradient will be computed against a wrong
-z0_hat and silently mislead training.
-
-CHECKPOINT SELECTION / EARLY STOPPING -- now PHASE-AWARE (was a bug before):
-
-  During warmup (epoch <= cls_warmup_epochs, classifier_active == False):
-      Selection and early stopping both key off val_noise_mse, exactly as
-      before -- there's no classifier signal yet, so this is the only
-      option.
-
-  After warmup (classifier_active == True):
-      Selection and early stopping SWITCH to hard-cls accuracy (the
-      one-step z0_hat -> frozen VAE decoder -> frozen classifier metric,
-      previously computed only as a diagnostic and never actually used).
-      The score is min() over {clean, perturbed} x {benign, malicious}
-      accuracy (perturbed included only if training.train_on_perturbed),
-      i.e. the worst-case cell -- maximized.
-
-      This switch uses a SEPARATE, freshly-instantiated EarlyStopper, so
-      the "best" baseline and the stall counter both implicitly reset the
-      moment classifier guidance turns on. Concretely this fixes the
-      failure mode from the previous run: selecting/stopping on
-      val_noise_mse the whole time meant noise-MSE rising (expected once
-      the classifier loss is active and trading off against pure
-      denoising) looked like "no improvement", so training stopped and
-      `diffusion_best.pt` ended up pinned to the last warmup epoch --
-      i.e. essentially a plain noise-MSE checkpoint that happened to have
-      classifier-loss code paths wired up but never actually used them.
+    python -u train_diffusion.py --config configs/diffusion_config.yaml
 """
 
 import argparse
@@ -88,16 +19,21 @@ from tqdm import tqdm
 from config_loader import load_config, resolve_device
 from data import build_datasets
 from models import VAE, DiffusionPurifier
-from utils import (save_checkpoint, print_metrics,
-                    build_optimizer, build_scheduler, EarlyStopper)
-from inference import load_model_weights, build_classifier  # eval-only loader + frozen classifier builder
-from train_vae import classifier_forward_from_probs  # differentiable soft-embedding forward, reused as-is
+from utils import (
+    save_checkpoint, load_checkpoint, print_metrics,
+    build_optimizer, build_scheduler, EarlyStopper,
+)
+from inference import load_model_weights, build_classifier
+
+try:
+    from train_vae import classifier_forward_from_soft as classifier_forward_from_probs
+except ImportError:
+    try:
+        from train_vae import classifier_forward_from_probs
+    except ImportError:
+        classifier_forward_from_probs = None
 
 
-# ---------------------------------------------------------------------------
-# Noise schedule (needed for the closed-form z0_hat estimate used by the
-# classifier loss). See module docstring CAVEAT above.
-# ---------------------------------------------------------------------------
 def compute_alphas_cumprod(beta_start, beta_end, num_timesteps, schedule, device):
     if schedule == "linear":
         betas = torch.linspace(beta_start, beta_end, num_timesteps, device=device)
@@ -110,30 +46,17 @@ def compute_alphas_cumprod(beta_start, beta_end, num_timesteps, schedule, device
         betas = (1 - (ac[1:] / ac[:-1])).clamp(max=0.999)
     else:
         raise ValueError(f"unknown beta_schedule: {schedule!r}")
-    alphas = 1.0 - betas
-    return torch.cumprod(alphas, dim=0)
+    return torch.cumprod(1.0 - betas, dim=0)
 
 
 def get_alphas_cumprod(diffusion, model_cfg, device):
-    """Prefer the diffusion model's own schedule if it exposes one under a
-    recognizable name; otherwise recompute from config and warn loudly.
-    See module docstring CAVEAT -- this must match DiffusionPurifier's
-    internal schedule exactly or the classifier-loss z0_hat estimate is
-    silently wrong."""
-    for attr_name in ("alphas_cumprod", "alpha_bars", "alphas_cumprod_buffer", "ac"):
-        if hasattr(diffusion, attr_name):
-            val = getattr(diffusion, attr_name)
+    for name in ("alphas_cumprod", "alpha_bars", "alphas_cumprod_buffer", "ac"):
+        if hasattr(diffusion, name):
+            val = getattr(diffusion, name)
             if torch.is_tensor(val) and val.numel() == model_cfg.num_timesteps:
-                print(f"[diffusion] using diffusion.{attr_name} for the closed-form z0 estimate")
+                print(f"[diffusion] using diffusion.{name}")
                 return val.to(device)
-    print(
-        "[diffusion][WARN] no recognized alphas_cumprod attribute found on "
-        "DiffusionPurifier -- recomputing locally from cfg.model "
-        "(beta_start/beta_end/num_timesteps/beta_schedule). This MUST match "
-        "the schedule used inside DiffusionPurifier.q_sample()/forward() "
-        "exactly, or the classifier-loss gradient is computed against a "
-        "wrong z0_hat. Verify against models.py before trusting these numbers."
-    )
+    print("[diffusion][WARN] recomputing alphas_cumprod from config")
     return compute_alphas_cumprod(
         model_cfg.beta_start, model_cfg.beta_end, model_cfg.num_timesteps,
         model_cfg.beta_schedule, device,
@@ -141,51 +64,60 @@ def get_alphas_cumprod(diffusion, model_cfg, device):
 
 
 def z0_hat_from_noise_pred(z_t, noise_pred, t, alphas_cumprod):
-    """Closed-form DDPM one-step estimate of z0 given (z_t, predicted noise, t).
-    No multi-step rollout needed -- this is what makes the classifier loss
-    cheap enough to run every training step."""
-    ac_t = alphas_cumprod[t]
-    ac_t = ac_t.view(z_t.size(0), *([1] * (z_t.dim() - 1)))
-    return (z_t - (1 - ac_t).sqrt() * noise_pred) / ac_t.sqrt()
+    ac_t = alphas_cumprod[t].view(z_t.size(0), *([1] * (z_t.dim() - 1)))
+    return (z_t - (1 - ac_t).sqrt() * noise_pred) / ac_t.sqrt().clamp(min=1e-5)
 
 
-# ---------------------------------------------------------------------------
-# On-the-fly token-level perturbation (proxy for a real attack -- see
-# module docstring). Operates directly on encoded id tensors since the
-# DataLoader only yields ids, not raw mnemonics.
-# ---------------------------------------------------------------------------
 def perturb_ids_batch(ids, pad_id, unk_id, vocab_size, n_swaps, rng, device):
-    """Randomly swaps n_swaps non-pad positions per sample to a random
-    non-pad/non-unk token id. Mirrors data.perturb_sequence's logic
-    (excludes PAD/UNK as swap targets), but batched at the tensor level."""
     out = ids.clone()
-    B, T = out.shape
     candidates = torch.tensor(
         [i for i in range(vocab_size) if i not in (pad_id, unk_id)],
         device=device,
     )
-    for b in range(B):
-        non_pad_positions = (out[b] != pad_id).nonzero(as_tuple=True)[0]
-        if non_pad_positions.numel() == 0:
+    for b in range(out.size(0)):
+        non_pad = (out[b] != pad_id).nonzero(as_tuple=True)[0]
+        if non_pad.numel() == 0:
             continue
-        k = min(n_swaps, non_pad_positions.numel())
-        chosen_positions = non_pad_positions[
-            torch.tensor(rng.sample(range(non_pad_positions.numel()), k), device=device)
-        ]
-        chosen_values = candidates[
+        k = min(n_swaps, non_pad.numel())
+        pos = non_pad[torch.tensor(rng.sample(range(non_pad.numel()), k), device=device)]
+        vals = candidates[
             torch.tensor([rng.randrange(len(candidates)) for _ in range(k)], device=device)
         ]
-        out[b, chosen_positions] = chosen_values
+        out[b, pos] = vals
     return out
 
 
 @torch.no_grad()
-def evaluate(diffusion, vae, loader, device):
-    """Plain noise-MSE on clean latents. Only used for checkpoint
-    selection/early-stopping DURING WARMUP now -- see module docstring."""
+def short_purify(diffusion, z0, alphas_cumprod, steps=30):
+    device = z0.device
+    B = z0.size(0)
+    T = alphas_cumprod.size(0)
+    t_start = min(T - 1, max(steps * 2, 80))
+    t = torch.full((B,), t_start, device=device, dtype=torch.long)
+    noise = torch.randn_like(z0)
+    ac = alphas_cumprod[t].view(B, *([1] * (z0.dim() - 1)))
+    z = ac.sqrt() * z0 + (1 - ac).sqrt() * noise
+    times = torch.linspace(t_start, 0, steps + 1, device=device).long()
+    for i in range(steps):
+        t_cur = times[i]
+        t_next = times[i + 1]
+        t_batch = torch.full((B,), int(t_cur.item()), device=device, dtype=torch.long)
+        noise_pred = diffusion(z, t_batch)
+        z0_hat = z0_hat_from_noise_pred(z, noise_pred, t_batch, alphas_cumprod)
+        ac_cur = alphas_cumprod[t_cur]
+        ac_next = alphas_cumprod[t_next] if t_next > 0 else torch.tensor(1.0, device=device)
+        pred_eps = (z - ac_cur.sqrt() * z0_hat) / (1 - ac_cur).sqrt().clamp(min=1e-5)
+        z = ac_next.sqrt() * z0_hat + (1 - ac_next).sqrt() * pred_eps
+    return z
+
+
+@torch.no_grad()
+def evaluate(diffusion, vae, loader, device, max_batches=None):
     diffusion.eval()
     total_loss, n = 0.0, 0
-    for x, _ in loader:
+    for step, (x, _) in enumerate(loader):
+        if max_batches is not None and step >= max_batches:
+            break
         x = x.to(device)
         mu, logvar = vae.encoder(x)
         z0 = vae.reparameterize(mu, logvar)
@@ -193,40 +125,34 @@ def evaluate(diffusion, vae, loader, device):
         t = torch.randint(0, diffusion.timesteps, (B,), device=device)
         z_t, noise = diffusion.q_sample(z0, t)
         noise_pred = diffusion(z_t, t)
-        loss = nn.functional.mse_loss(noise_pred, noise)
-        total_loss += loss.item() * B
+        total_loss += nn.functional.mse_loss(noise_pred, noise).item() * B
         n += B
-    return total_loss / n
+    return total_loss / max(n, 1)
 
 
 @torch.no_grad()
-def evaluate_hard_cls_acc(diffusion, vae, classifier, loader, device, alphas_cumprod,
-                           pad_id, unk_id, vocab_size, n_swaps, rng, train_on_perturbed):
-    """Hard (argmax) decode of the one-step z0_hat estimate, run through the
-    real classifier, per-class accuracy. Reported for both clean and (if
-    enabled) perturbed val latents. This is now ALSO the checkpoint
-    selection / early-stopping metric once classifier guidance is active
-    (post-warmup) -- see module docstring and the caller in main()."""
+def evaluate_hard_cls_acc(
+    diffusion, vae, classifier, loader, device, alphas_cumprod,
+    pad_id, unk_id, vocab_size, n_swaps, rng, train_on_perturbed,
+    hard_val_steps=30, max_batches=None,
+):
     diffusion.eval()
     correct = {"clean": [0, 0], "perturbed": [0, 0]}
     total = {"clean": [0, 0], "perturbed": [0, 0]}
-
-    for x, label in loader:
+    for step, (x, label) in enumerate(loader):
+        if max_batches is not None and step >= max_batches:
+            break
         x, label = x.to(device), label.to(device)
         variants = {"clean": x}
         if train_on_perturbed:
-            variants["perturbed"] = perturb_ids_batch(x, pad_id, unk_id, vocab_size, n_swaps, rng, device)
-
+            variants["perturbed"] = perturb_ids_batch(
+                x, pad_id, unk_id, vocab_size, n_swaps, rng, device,
+            )
         for name, ids in variants.items():
             mu, logvar = vae.encoder(ids)
             z0 = vae.reparameterize(mu, logvar)
-            B = z0.size(0)
-            t = torch.randint(0, diffusion.timesteps, (B,), device=device)
-            z_t, noise = diffusion.q_sample(z0, t)
-            noise_pred = diffusion(z_t, t)
-            z0_hat = z0_hat_from_noise_pred(z_t, noise_pred, t, alphas_cumprod)
-            recon_logits = vae.decoder(z0_hat)
-            hard_ids = recon_logits.argmax(dim=-1)
+            z_purified = short_purify(diffusion, z0, alphas_cumprod, steps=hard_val_steps)
+            hard_ids = vae.decoder(z_purified).argmax(dim=-1)
             preds = classifier(hard_ids).argmax(dim=1)
             for c in (0, 1):
                 m = label == c
@@ -234,27 +160,24 @@ def evaluate_hard_cls_acc(diffusion, vae, classifier, loader, device, alphas_cum
                 if n_c:
                     correct[name][c] += ((preds == label) & m).sum().item()
                     total[name][c] += n_c
+    names = ("clean", "perturbed") if train_on_perturbed else ("clean",)
+    return {
+        f"{name}_{tag}": correct[name][i] / max(total[name][i], 1)
+        for name in names
+        for i, tag in enumerate(("benign", "malicious"))
+    }
 
-    out = {}
-    for name in ("clean", "perturbed") if train_on_perturbed else ("clean",):
-        out[f"{name}_benign"] = correct[name][0] / max(total[name][0], 1)
-        out[f"{name}_malicious"] = correct[name][1] / max(total[name][1], 1)
-    return out
 
-
-def hard_cls_selection_score(hard_acc, train_on_perturbed):
-    """Worst-case cell across {clean, perturbed} x {benign, malicious}
-    hard-cls accuracy -- this is what gets MAXIMIZED for checkpoint
-    selection/early-stopping once classifier guidance is active. Using the
-    min (rather than e.g. an average) matches the intent of the diagnostic
-    that was already being printed (`min(B,M)`), just extended to also
-    cover the perturbed regime when it's part of training -- selecting a
-    checkpoint that's great on clean but collapses under the synthetic
-    attack would defeat the point of turning train_on_perturbed on."""
-    keys = ["clean_benign", "clean_malicious"]
-    if train_on_perturbed:
-        keys += ["perturbed_benign", "perturbed_malicious"]
-    return min(hard_acc[k] for k in keys)
+def hard_cls_selection_score(hard_acc, train_on_perturbed=True):
+    cb = hard_acc.get("clean_benign", 0.0)
+    pb = hard_acc.get("perturbed_benign", 0.0)
+    cm = hard_acc.get("clean_malicious", 0.0)
+    pm = hard_acc.get("perturbed_malicious", 0.0)
+    worst_benign = min(cb, pb) if train_on_perturbed else cb
+    worst_mal = min(cm, pm) if train_on_perturbed else cm
+    if worst_mal >= 0.75:
+        return 0.25 * worst_mal + 0.75 * worst_benign
+    return 0.45 * worst_mal + 0.55 * worst_benign
 
 
 def main():
@@ -267,143 +190,166 @@ def main():
     device = resolve_device(t.device)
     torch.manual_seed(t.seed)
 
-    datasets, vocab = build_datasets(cfg.data)
-    train_loader = DataLoader(datasets["train"], batch_size=t.batch_size,
-                               shuffle=True, num_workers=t.num_workers)
-    val_loader = DataLoader(datasets["val"], batch_size=t.batch_size,
-                             num_workers=t.num_workers)
+    max_train_batches = t.get("max_train_batches", None)
+    max_val_batches = t.get("max_val_batches", 50)
+    cls_every_n = int(t.get("cls_every_n_steps", 1))
+    pert_every_n = int(t.get("perturbed_every_n_steps", 1))
+    hard_val_steps = int(cfg.get("purification", {}).get("hard_val_steps", 30))
 
-    # --- load frozen VAE ---
+    datasets, vocab = build_datasets(cfg.data)
+    train_loader = DataLoader(
+        datasets["train"], batch_size=t.batch_size,
+        shuffle=True, num_workers=t.num_workers, pin_memory=(device.type == "cuda"),
+    )
+    val_loader = DataLoader(
+        datasets["val"], batch_size=t.batch_size,
+        num_workers=t.num_workers, pin_memory=(device.type == "cuda"),
+    )
+
     vae_cfg = load_config(cfg.vae.config_path)
-    vae = VAE(vocab.size, vocab.pad_id, vae_cfg).to(device)
+    bos_id = getattr(vocab, "bos_id", None) or vocab.pad_id
+    try:
+        vae = VAE(vocab.size, vocab.pad_id, bos_id, vae_cfg).to(device)
+    except TypeError:
+        vae = VAE(vocab.size, vocab.pad_id, vae_cfg).to(device)
     load_model_weights(vae, cfg.vae.checkpoint_path, device)
     for p in vae.parameters():
         p.requires_grad = False
     vae.eval()
 
+    vae_latent = getattr(vae_cfg.model, "latent_dim", None)
+    if vae_latent is not None and int(vae_latent) != int(cfg.model.latent_dim):
+        raise ValueError(
+            f"latent_dim mismatch: VAE={vae_latent} vs diffusion={cfg.model.latent_dim}"
+        )
+
     diffusion = DiffusionPurifier(cfg).to(device)
     opt = build_optimizer(t.optimizer, diffusion.parameters(), t.learning_rate, t.weight_decay)
     sched = build_scheduler(t.lr_scheduler, opt, t.lr_patience, t.lr_factor, t.num_epochs)
 
-    # Two independent stoppers: `stopper_warmup` governs early stopping while
-    # classifier guidance is off (mode="min" on val_noise_mse, unchanged
-    # behavior). `stopper_cls` governs it once classifier guidance turns on
-    # (mode="max" on hard-cls score). Being a *separate* fresh instance is
-    # what gives us the "reset the baseline at the warmup boundary" behavior
-    # -- it has no memory of the warmup phase's val_noise_mse history.
     stopper_warmup = EarlyStopper(t.early_stopping_patience, mode="min")
     stopper_cls = EarlyStopper(t.early_stopping_patience, mode="max")
-
     best_ckpt = os.path.join(t.checkpoint_dir, "diffusion_best.pt")
-    best_val_loss = float("inf")
-    best_hard_score = float("-inf")
+    os.makedirs(t.checkpoint_dir, exist_ok=True)
 
-    # ---------------------------------------------------------
-    # Classifier-guided loss setup
-    # ---------------------------------------------------------
     use_classifier_loss = bool(t.get("use_classifier_loss", False))
     cls_weight = float(t.get("cls_weight", 1.0))
     cls_warmup_epochs = int(t.get("cls_warmup_epochs", 0))
     cls_weight_anneal_epochs = int(t.get("cls_weight_anneal_epochs", 0))
-    cls_class_weights_cfg = t.get("cls_class_weights", None)
+    cls_w_cfg = t.get("cls_class_weights", None)
     cls_class_weights = (
-        torch.tensor(cls_class_weights_cfg, dtype=torch.float, device=device)
-        if cls_class_weights_cfg else None
+        torch.tensor(cls_w_cfg, dtype=torch.float, device=device) if cls_w_cfg else None
     )
     train_on_perturbed = bool(t.get("train_on_perturbed", False))
-
     perturb_cfg = cfg.get("perturbation", {})
     n_swaps = int(perturb_cfg.get("n_swaps", 5))
-    perturb_seed = int(perturb_cfg.get("seed", 123))
-    rng = random.Random(perturb_seed)
+    rng = random.Random(int(perturb_cfg.get("seed", 123)))
+    latent_noise_std = float(t.get("latent_noise_std", 0.0))
+    latent_noise_prob = float(t.get("latent_noise_prob", 0.0))
 
     classifier = None
     alphas_cumprod = None
     if use_classifier_loss:
+        if classifier_forward_from_probs is None:
+            raise ImportError("Need classifier_forward_from_soft/probs from train_vae.py")
         if not cfg.get("classifier"):
-            raise ValueError(
-                "training.use_classifier_loss=true requires a top-level "
-                "`classifier:` section in diffusion_config.yaml (source_dir, "
-                "config_path, model_class, checkpoint_path) -- same shape as "
-                "inference_config.yaml's classifier section."
-            )
+            raise ValueError("use_classifier_loss=true requires classifier: section")
         classifier = build_classifier(cfg, vocab, device)
         for p in classifier.parameters():
             p.requires_grad = False
-        classifier.train()  # cudnn RNN backward needs train mode
+        classifier.train()
         for m in classifier.modules():
             if isinstance(m, nn.Dropout):
-                m.eval()  # force Dropout to eval, same pattern as train_vae.py
-
-        # Same cudnn RNN backward requirement applies to the VAE decoder:
-        # once classifier_active, gradients need to flow BACK THROUGH
-        # vae.decoder(z0_hat) to reach the diffusion model, even though the
-        # decoder's own weights stay frozen (requires_grad=False). cudnn's
-        # RNN backward implementation refuses to run at all unless the
-        # module is in .train() mode (it needs that to have retained the
-        # right reserve buffers during the forward pass) -- this is exactly
-        # what crashed at epoch 16 in the first run of this script, the
-        # moment warmup ended and decoder backward was needed for the first
-        # time. Force Dropout back to eval so the frozen model's actual
-        # numeric behavior doesn't otherwise change; only its backward
-        # capability is affected. vae.encoder forward calls stay wrapped in
-        # torch.no_grad() everywhere in this file, so this has no effect on
-        # the encoder side either way.
+                m.eval()
         vae.train()
         for m in vae.modules():
             if isinstance(m, nn.Dropout):
                 m.eval()
-
         alphas_cumprod = get_alphas_cumprod(diffusion, cfg.model, device)
-
         print(
-            f"[classifier-loss] enabled, cls_weight={cls_weight}, "
-            f"cls_warmup_epochs={cls_warmup_epochs}, "
-            f"cls_weight_anneal_epochs={cls_weight_anneal_epochs}, "
-            f"cls_class_weights={cls_class_weights_cfg}, "
-            f"train_on_perturbed={train_on_perturbed} (n_swaps={n_swaps}, seed={perturb_seed})"
+            f"[cls] w={cls_weight} warmup={cls_warmup_epochs} anneal={cls_weight_anneal_epochs} "
+            f"class_w={cls_w_cfg} perturbed={train_on_perturbed} n_swaps={n_swaps} "
+            f"cls_every={cls_every_n} pert_every={pert_every_n} hard_val_steps={hard_val_steps}"
         )
 
-    # ---------------------------------------------------------
-    # TensorBoard
-    # ---------------------------------------------------------
+    print(
+        f"[caps] max_train_batches={max_train_batches} max_val_batches={max_val_batches} "
+        f"batch_size={t.batch_size}"
+    )
+
     tb_dir = os.path.join(t.log_dir, "diffusion_tb")
     os.makedirs(tb_dir, exist_ok=True)
     writer = SummaryWriter(log_dir=tb_dir)
-    print(f"[tensorboard] logging to {tb_dir}")
-    print(f"[tensorboard] run:  tensorboard --logdir {tb_dir}")
-
     global_step = 0
 
-    for epoch in range(1, t.num_epochs + 1):
+    start_epoch = 1
+    best_val_loss = float("inf")
+    best_hard_score = float("-inf")
+
+    resume_path = None
+    if os.path.isfile(best_ckpt):
+        resume_path = best_ckpt
+    else:
+        epoch20 = os.path.join(t.checkpoint_dir, "diffusion_epoch20.pt")
+        if os.path.isfile(epoch20):
+            resume_path = epoch20
+
+    if resume_path is not None:
+        try:
+            diffusion, opt, saved_epoch, saved_val_loss, saved_val_acc = load_checkpoint(
+                diffusion, opt, resume_path, device
+            )
+            start_epoch = saved_epoch + 1
+            if saved_val_loss is not None:
+                best_val_loss = saved_val_loss
+            if saved_val_acc is not None:
+                best_hard_score = saved_val_acc
+            print(f"[resume] {resume_path} epoch={saved_epoch} -> continue from {start_epoch}")
+        except Exception as e:
+            print(f"[resume] failed on {resume_path}: {e}")
+            start_epoch = 1
+    else:
+        print("[train] no checkpoint found, starting from epoch 1")
+
+    if start_epoch > t.num_epochs:
+        print("[train] already past num_epochs, exiting")
+        return
+
+    for epoch in range(start_epoch, t.num_epochs + 1):
         diffusion.train()
-        running_loss = running_noise_loss = running_cls_loss = 0.0
+        running_loss = running_noise = running_cls = 0.0
         running_n = 0
 
         classifier_active = use_classifier_loss and (epoch > cls_warmup_epochs)
-        if use_classifier_loss and cls_warmup_epochs > 0 and epoch == cls_warmup_epochs + 1:
-            print(
-                f"[curriculum] epoch {epoch}: warmup complete, classifier loss now active -- "
-                f"switching checkpoint selection / early stopping from val_noise_mse to "
-                f"hard-cls score (min over clean/perturbed x benign/malicious accuracy)"
-            )
+        if use_classifier_loss and epoch == cls_warmup_epochs + 1:
+            print(f"[curriculum] epoch {epoch}: classifier ON -> hard-cls (short_purify)")
 
         if classifier_active and cls_weight_anneal_epochs > 0:
             ramp = min(1.0, (epoch - cls_warmup_epochs) / cls_weight_anneal_epochs)
-            cur_cls_weight = cls_weight * ramp
+            cur_cls_w = cls_weight * ramp
         else:
-            cur_cls_weight = cls_weight if classifier_active else 0.0
+            cur_cls_w = cls_weight if classifier_active else 0.0
 
-        pbar = tqdm(train_loader, desc=f"[diffusion] epoch {epoch}/{t.num_epochs}")
-        for x, label in pbar:
-            x, label = x.to(device), label.to(device)
+        pbar = tqdm(train_loader, desc=f"[diffusion] {epoch}/{t.num_epochs}")
+        for step, (x, label) in enumerate(pbar):
+            if max_train_batches is not None and step >= max_train_batches:
+                break
+
+            x = x.to(device, non_blocking=True)
+            label = label.to(device, non_blocking=True)
 
             with torch.no_grad():
                 mu, logvar = vae.encoder(x)
                 z0_clean = vae.reparameterize(mu, logvar)
+                if latent_noise_std > 0 and random.random() < latent_noise_prob:
+                    z0_clean = z0_clean + latent_noise_std * torch.randn_like(z0_clean)
 
                 z0_pert = None
-                if classifier_active and train_on_perturbed:
+                do_pert = (
+                    classifier_active and train_on_perturbed
+                    and (global_step % pert_every_n == 0)
+                )
+                if do_pert:
                     x_pert = perturb_ids_batch(
                         x, vocab.pad_id, vocab.unk_id, vocab.size, n_swaps, rng, device,
                     )
@@ -411,43 +357,54 @@ def main():
                     z0_pert = vae.reparameterize(mu_p, logvar_p)
 
             B = z0_clean.size(0)
+            opt.zero_grad(set_to_none=True)
 
-            opt.zero_grad()
-
-            # --- core noise-MSE objective on clean latents (unchanged) ---
-            step_t = torch.randint(0, diffusion.timesteps, (B,), device=device)
-            z_t, noise = diffusion.q_sample(z0_clean, step_t)
-            noise_pred = diffusion(z_t, step_t)
+            t_step = torch.randint(0, diffusion.timesteps, (B,), device=device)
+            z_t, noise = diffusion.q_sample(z0_clean, t_step)
+            noise_pred = diffusion(z_t, t_step)
             noise_loss = nn.functional.mse_loss(noise_pred, noise)
             loss = noise_loss
+            cls_val = None
 
-            cls_loss_val = None
-            if classifier_active:
-                z0_hat_clean = z0_hat_from_noise_pred(z_t, noise_pred, step_t, alphas_cumprod)
-                recon_logits_clean = vae.decoder(z0_hat_clean)
-                probs_clean = torch.softmax(recon_logits_clean, dim=-1)
-                cls_logits_clean = classifier_forward_from_probs(classifier, probs_clean)
-                cls_loss = nn.functional.cross_entropy(cls_logits_clean, label, weight=cls_class_weights)
+            do_cls = classifier_active and (global_step % cls_every_n == 0)
+            if do_cls:
+                z0_hat = z0_hat_from_noise_pred(z_t, noise_pred, t_step, alphas_cumprod)
+                logits = vae.decoder(z0_hat)
+                probs_soft = torch.softmax(logits / 0.7, dim=-1)
+                hard_ids = logits.argmax(dim=-1)
+                probs_hard = nn.functional.one_hot(
+                    hard_ids, num_classes=logits.size(-1)
+                ).float()
+                probs = 0.55 * probs_soft + 0.45 * probs_hard
+                cls_logits = classifier_forward_from_probs(classifier, probs)
+                cls_loss = nn.functional.cross_entropy(
+                    cls_logits, label, weight=cls_class_weights,
+                )
 
                 if z0_pert is not None:
-                    step_t2 = torch.randint(0, diffusion.timesteps, (B,), device=device)
-                    z_t2, noise2 = diffusion.q_sample(z0_pert, step_t2)
-                    noise_pred2 = diffusion(z_t2, step_t2)
-                    # Also fold the perturbed branch's noise-MSE into the
-                    # core objective, so the model learns to denoise
-                    # perturbed latents too, not just clean ones.
+                    t2 = torch.randint(0, diffusion.timesteps, (B,), device=device)
+                    z_t2, noise2 = diffusion.q_sample(z0_pert, t2)
+                    noise_pred2 = diffusion(z_t2, t2)
                     noise_loss = noise_loss + nn.functional.mse_loss(noise_pred2, noise2)
                     loss = noise_loss
+                    z0_hat_p = z0_hat_from_noise_pred(z_t2, noise_pred2, t2, alphas_cumprod)
+                    logits_p = vae.decoder(z0_hat_p)
+                    probs_soft_p = torch.softmax(logits_p / 0.7, dim=-1)
+                    hard_ids_p = logits_p.argmax(dim=-1)
+                    probs_hard_p = nn.functional.one_hot(
+                        hard_ids_p, num_classes=logits_p.size(-1)
+                    ).float()
+                    probs_p = 0.55 * probs_soft_p + 0.45 * probs_hard_p
+                    cls_logits_p = classifier_forward_from_probs(classifier, probs_p)
+                    cls_loss = 0.5 * (
+                        cls_loss
+                        + nn.functional.cross_entropy(
+                            cls_logits_p, label, weight=cls_class_weights,
+                        )
+                    )
 
-                    z0_hat_pert = z0_hat_from_noise_pred(z_t2, noise_pred2, step_t2, alphas_cumprod)
-                    recon_logits_pert = vae.decoder(z0_hat_pert)
-                    probs_pert = torch.softmax(recon_logits_pert, dim=-1)
-                    cls_logits_pert = classifier_forward_from_probs(classifier, probs_pert)
-                    cls_loss_pert = nn.functional.cross_entropy(cls_logits_pert, label, weight=cls_class_weights)
-                    cls_loss = (cls_loss + cls_loss_pert) / 2.0
-
-                cls_loss_val = cls_loss.item()
-                loss = loss + cur_cls_weight * cls_loss
+                cls_val = cls_loss.item()
+                loss = loss + cur_cls_w * cls_loss
 
             loss.backward()
             if t.grad_clip_norm:
@@ -455,57 +412,54 @@ def main():
             opt.step()
 
             running_loss += loss.item() * B
-            running_noise_loss += noise_loss.item() * B
-            if cls_loss_val is not None:
-                running_cls_loss += cls_loss_val * B
+            running_noise += noise_loss.item() * B
+            if cls_val is not None:
+                running_cls += cls_val * B
             running_n += B
 
-            postfix = dict(loss=loss.item(), noise_mse=noise_loss.item())
-            if cls_loss_val is not None:
-                postfix.update(cls_loss=cls_loss_val, cls_w=round(cur_cls_weight, 3))
-            elif use_classifier_loss:
+            postfix = {"loss": f"{loss.item():.3f}", "n_mse": f"{noise_loss.item():.3f}"}
+            if cls_val is not None:
+                postfix["cls"] = f"{cls_val:.3f}"
+                postfix["cls_w"] = f"{cur_cls_w:.3f}"
+            elif use_classifier_loss and not classifier_active:
                 postfix["warmup"] = f"{epoch}/{cls_warmup_epochs}"
             pbar.set_postfix(**postfix)
 
-            writer.add_scalar("loss/train_step_total", loss.item(), global_step)
-            writer.add_scalar("loss/train_step_noise", noise_loss.item(), global_step)
-            if cls_loss_val is not None:
-                writer.add_scalar("loss/train_step_cls", cls_loss_val, global_step)
+            writer.add_scalar("loss/step_total", loss.item(), global_step)
+            writer.add_scalar("loss/step_noise", noise_loss.item(), global_step)
+            if cls_val is not None:
+                writer.add_scalar("loss/step_cls", cls_val, global_step)
             global_step += 1
 
-        train_loss = running_loss / running_n
-        train_noise_loss = running_noise_loss / running_n
-        val_loss = evaluate(diffusion, vae, val_loader, device)
+        train_loss = running_loss / max(running_n, 1)
+        train_noise = running_noise / max(running_n, 1)
+        val_loss = evaluate(diffusion, vae, val_loader, device, max_batches=max_val_batches)
 
-        epoch_metrics = {
-            "train_loss_total": train_loss,
-            "train_noise_mse": train_noise_loss,
+        metrics = {
+            "train_loss": train_loss,
+            "train_noise_mse": train_noise,
             "val_noise_mse": val_loss,
         }
-        if classifier_active:
-            epoch_metrics["train_cls_loss"] = running_cls_loss / running_n
-            epoch_metrics["cls_weight_current"] = cur_cls_weight
+        if classifier_active and running_cls > 0:
+            metrics["train_cls_loss"] = running_cls / max(running_n, 1)
+            metrics["cls_weight"] = cur_cls_w
+        print_metrics(f"epoch {epoch}", metrics)
 
-        print_metrics(f"epoch {epoch}", epoch_metrics)
-
-        # --- hard classifier accuracy: diagnostic during warmup, but the
-        # ACTUAL selection/early-stop metric once classifier_active (below) ---
         hard_acc = None
         if classifier_active:
             hard_acc = evaluate_hard_cls_acc(
                 diffusion, vae, classifier, val_loader, device, alphas_cumprod,
-                vocab.pad_id, vocab.unk_id, vocab.size, n_swaps, rng, train_on_perturbed,
+                vocab.pad_id, vocab.unk_id, vocab.size, n_swaps, rng,
+                train_on_perturbed, hard_val_steps=hard_val_steps,
+                max_batches=max_val_batches,
             )
-            print(f"  [hard-val, one-step z0_hat] {hard_acc}")
+            print(f"  [hard-val] {hard_acc}")
             for k, v in hard_acc.items():
-                writer.add_scalar(f"hard_cls_acc/{k}", v, epoch)
+                writer.add_scalar(f"hard_cls/{k}", v, epoch)
 
-        current_lr = opt.param_groups[0]["lr"]
-        writer.add_scalar("loss/train_epoch_total", train_loss, epoch)
-        writer.add_scalar("loss/train_epoch_noise", train_noise_loss, epoch)
-        writer.add_scalar("loss/val_epoch_noise", val_loss, epoch)
-        writer.add_scalar("lr", current_lr, epoch)
-        writer.add_scalar("curriculum/classifier_active", float(classifier_active), epoch)
+        writer.add_scalar("loss/train", train_loss, epoch)
+        writer.add_scalar("loss/val_noise", val_loss, epoch)
+        writer.add_scalar("lr", opt.param_groups[0]["lr"], epoch)
         writer.flush()
 
         if sched is not None:
@@ -514,18 +468,6 @@ def main():
             else:
                 sched.step()
 
-        # ---------------------------------------------------------------
-        # Checkpoint selection / early stopping -- PHASE-AWARE.
-        #
-        # Warmup phase: unchanged, select/stop on val_noise_mse.
-        #
-        # Classifier-active phase: select/stop on hard-cls score instead.
-        # Using `stopper_cls` (a fresh EarlyStopper never stepped during
-        # warmup) means the patience counter and "best" baseline both
-        # naturally reset the moment this phase begins -- we don't want
-        # a plateau in val_noise_mse from *before* classifier guidance
-        # turned on counting against the classifier-guided phase's patience.
-        # ---------------------------------------------------------------
         if not classifier_active:
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
@@ -533,40 +475,36 @@ def main():
                     model=diffusion, optimizer=opt, epoch=epoch, path=best_ckpt,
                     val_loss=val_loss, val_acc=None,
                 )
-                print(f"[best] New best val_noise_mse (warmup phase): {val_loss:.6f}")
+                print(f"[best] val_noise_mse={val_loss:.6f}")
             stop = stopper_warmup.step(val_loss)
         else:
-            hard_score = hard_cls_selection_score(hard_acc, train_on_perturbed)
-            if hard_score > best_hard_score:
-                best_hard_score = hard_score
+            score = hard_cls_selection_score(hard_acc, train_on_perturbed)
+            if score > best_hard_score:
+                best_hard_score = score
                 save_checkpoint(
                     model=diffusion, optimizer=opt, epoch=epoch, path=best_ckpt,
-                    val_loss=val_loss, val_acc=hard_score,
+                    val_loss=val_loss, val_acc=score,
                 )
-                print(
-                    f"[best] New best hard-cls score (worst-case cell)={hard_score:.4f} "
-                    f"(val_noise_mse={val_loss:.6f}, not used for selection in this phase)"
-                )
-            stop = stopper_cls.step(hard_score)
+                print(f"[best] hard-cls={score:.4f}")
+            stop = stopper_cls.step(score)
 
-        if epoch % cfg.logging.save_every_n_epochs == 0:
+        if epoch % int(cfg.logging.save_every_n_epochs) == 0:
             save_checkpoint(
                 model=diffusion, optimizer=opt, epoch=epoch,
                 path=os.path.join(t.checkpoint_dir, f"diffusion_epoch{epoch}.pt"),
-                val_loss=val_loss, val_acc=(hard_acc and hard_cls_selection_score(hard_acc, train_on_perturbed)),
+                val_loss=val_loss,
+                val_acc=(hard_acc and hard_cls_selection_score(hard_acc, train_on_perturbed)),
             )
 
         if stop:
-            metric_name = "val_noise_mse" if not classifier_active else "hard-cls score"
-            print(f"[early stop] no improvement in {metric_name} for {t.early_stopping_patience} epochs, stopping.")
+            print(f"[early stop] patience={t.early_stopping_patience}")
             break
 
     writer.close()
-    print_metrics(
-        "diffusion training complete",
-        {"best_val_noise_mse (warmup phase)": best_val_loss,
-         "best_hard_cls_score (post-warmup phase)": best_hard_score},
-    )
+    print_metrics("done", {
+        "best_val_noise_mse": best_val_loss,
+        "best_hard_cls_score": best_hard_score,
+    })
 
 
 if __name__ == "__main__":

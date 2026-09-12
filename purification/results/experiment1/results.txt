@@ -1,0 +1,37 @@
+
+=== epoch 19 ===
+  train_loss              : 10.5166
+  train_token_acc         : 0.3051
+  train_tok_acc_benign    : 0.3323
+  train_tok_acc_malicious : 0.2755
+  val_loss                : 2.8164
+  val_token_acc           : 0.3173
+  train_cls_loss          : 0.2808
+  train_cls_acc_overall   : 0.8424
+  train_cls_acc_benign    : 0.9552
+  train_cls_acc_malicious : 0.7290
+  train_hard_cls_acc_benign: 0.7090
+  train_hard_cls_acc_malicious: 0.5886
+  val_hard_cls_acc_benign : 0.5478
+  val_hard_cls_acc_malicious: 0.6366
+
+  [per-class] tok_acc       B=0.3323  M=0.2755
+  [soft]      cls_acc_on_recon  B=0.9552  M=0.7290
+  [hard-train]cls_acc_on_recon  B=0.7090  M=0.5886  (subsampled)
+  [hard-val]  cls_acc_on_recon  B=0.5478  M=0.6366
+  [gumbel]    tau=0.6203  hard=True
+[early stop] no improvement in 10 epochs, stopping.
+[stream] pausing to download data...
+[stream] pausing to download data...
+[stream] pausing to download data...
+
+
+=== vae training complete ===
+  best_val_token_acc      : 0.3093
+  best_selection_metric   : 0.5884
+  final_test_loss         : 2.8241
+  final_test_token_acc    : 0.3193
+  final_test_hard_cls_acc_benign: 0.5530
+  final_test_hard_cls_acc_malicious: 0.6424
+
+(.venv) ibrahem@knights-lab-m2:~/projects/D-MOP/purification$ 

@@ -1,0 +1,82 @@
+data:
+  use_hf_streaming: true
+  hf_repo_id: HemaTheHema/D-mop
+  hf_manifest_files:
+    - train_manifest.jsonl
+  hf_opcode_categories:
+    - opcode
+  cache_dir: ./hf_cache
+  cache_max_gb: null
+  shards_in_flight: 5
+  vocab_path: ./artifacts/opcode_vocab.json
+  max_seq_len: 1000
+  min_seq_len: 3
+  lazy_loading: true
+  train_split: 0.8
+  val_split: 0.1
+  test_split: 0.1
+  split_seed: 42
+
+vae:
+  checkpoint_path: ./checkpoints/vae_best.pt
+  config_path: ./configs/vae_config.yaml
+
+classifier:
+  source_dir: /home/ibrahem/projects/D-MOP/cnn_lstm_pipeline/src
+  config_path: ./configs/classifier_config.yaml
+  model_class: classifier_model.CNNLSTMClassifier
+  checkpoint_path: ./checkpoints/classifier/best.pt
+
+model:
+  latent_dim: 256
+  hidden_size: 512
+  time_embed_dim: 128
+  num_timesteps: 250
+  beta_start: 0.0001
+  beta_end: 0.02
+  beta_schedule: cosine
+
+training:
+  batch_size: 16
+  max_train_batches: 800
+  max_val_batches: 50
+  num_epochs: 100
+  learning_rate: 0.0002
+  weight_decay: 0.0
+  optimizer: adamw
+  lr_scheduler: cosine
+  lr_patience: 3
+  lr_factor: 0.5
+  early_stopping_metric: val_noise_mse
+  grad_clip_norm: 1.0
+
+  use_classifier_loss: true
+  cls_warmup_epochs: 20
+  cls_weight: 0.7
+  cls_weight_anneal_epochs: 15
+  cls_class_weights: [4.0, 2.0]
+  cls_every_n_steps: 4
+
+  train_on_perturbed: true
+  perturbed_every_n_steps: 8
+
+  latent_noise_std: 0.05
+  latent_noise_prob: 0.4
+
+  early_stopping_patience: 25
+  device: cuda
+  seed: 42
+  num_workers: 4
+  checkpoint_dir: ./checkpoints
+  log_dir: ./logs
+
+perturbation:
+  n_swaps: 8
+  seed: 123
+
+purification:
+  purify_steps: 50
+
+logging:
+  log_every_n_steps: 50
+  save_every_n_epochs: 5

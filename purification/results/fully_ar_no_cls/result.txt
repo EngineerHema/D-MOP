@@ -1,0 +1,8 @@
+Metric,Best / Final value
+Val free-run token acc,0.412
+Test free-run token acc,0.416
+Val teacher-forced token acc,~0.72
+Median correct prefix length,5–7
+Mean correct prefix length,~45–57
+Earlier probe B_acc (recon),0.50 – 0.67 (unstable)
+Earlier probe M_acc (recon),0.85 – 0.94

@@ -1,0 +1,47 @@
+
+=== inference summary - MALICIOUS ONLY (purification=vae_diffusion) ===
+  n_samples               : 11062
+  purification_method     : vae_diffusion
+  detection_rate_clean    : 0.9631
+  detection_rate_perturbed_no_purification: 0.1690
+  detection_rate_after_purification: 0.3558
+  detection_rate_delta_purified_minus_perturbed: 0.1869
+  avg_confidence_clean    : 0.9898
+  avg_confidence_perturbed: 0.8160
+  avg_confidence_purified : 0.9124
+  n_flipped_by_purification: 3847
+  n_recovered_benign_to_malicious: 2957
+  n_broken_malicious_to_benign: 890
+
+
+=== inference summary - BENIGN ONLY (purification=vae_diffusion) ===
+  n_samples               : 8259
+  purification_method     : vae_diffusion
+  false_positive_rate_clean: 0.0346
+  false_positive_rate_perturbed_no_purification: 0.0236
+  false_positive_rate_after_purification: 0.3467
+  false_positive_rate_delta_purified_minus_perturbed: 0.3230
+  avg_confidence_clean    : 0.9871
+  avg_confidence_perturbed: 0.9874
+  avg_confidence_purified : 0.8915
+  n_flipped_by_purification: 2818
+  n_new_false_positives_from_purification: 2743
+  n_false_positives_fixed_by_purification: 75
+
+
+=== inference summary - OVERALL, both classes (purification=vae_diffusion) ===
+  n_samples               : 19321
+  n_malicious             : 11062
+  n_benign                : 8259
+  purification_method     : vae_diffusion
+  accuracy_clean          : 0.9641
+  accuracy_perturbed_no_purification: 0.5141
+  accuracy_after_purification: 0.4830
+  accuracy_delta_purified_minus_perturbed: -0.0311
+  avg_confidence_clean    : 0.9886
+  avg_confidence_perturbed: 0.8893
+  avg_confidence_purified : 0.9035
+  n_flipped_by_purification: 6665
+  n_flipped_to_malicious  : 5700
+  n_flipped_to_benign     : 965
+  results_path            : ./logs/inference_results.jsonl

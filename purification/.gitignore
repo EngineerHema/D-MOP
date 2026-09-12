@@ -1,4 +1,12 @@
-checkpoints/
+# ignore entirely
 logs/
 hf_cache/
-results/
+
+# checkpoints/: ignore everything except files ending in _best.pt
+checkpoints/*
+!checkpoints/*_best.pt
+
+# results/: push everything except .pt files
+results/**/*.pt
+
+black_box_attacked_datasets/

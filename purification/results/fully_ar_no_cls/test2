@@ -1,0 +1,82 @@
+/projects/D-MOP/purification$ python inference.py --config configs/inference_config.yaml --purification-method vae_only --limit 250
+[inference] purification method = vae_only
+[inference] use_hf_streaming=true -- clean_hf_category='normal_test', perturbed_hf_category='BMOP_test2', cache_dir='./hf_cache' (shards already extracted under cache_dir are reused, not re-downloaded -- only missing shards trigger network I/O)
+[data] /home/ibrahem/.cache/huggingface/hub/datasets--HemaTheHema--D-mop/snapshots/5ec9be90ad63072f5f65524d9518e1754cb4ff08/test_manifest.jsonl: 19321 manifest entries, reading opcode files...
+[data] loading test_manifest.jsonl: 100%|██████████████████████████████████████████████████| 19321/19321 [00:22<00:00, 853.63it/s]
+[data] loaded 19321 samples (skipped: 0 missing opcode file, 0 too short, 0 bad label)
+[data] split sizes: train=0 val=0 test=19321
+[data] /home/ibrahem/.cache/huggingface/hub/datasets--HemaTheHema--D-mop/snapshots/5ec9be90ad63072f5f65524d9518e1754cb4ff08/test_manifest.jsonl: 19321 manifest entries, reading opcode files...
+[data] loading test_manifest.jsonl: 100%|██████████████████████████████████████████████████| 19321/19321 [00:22<00:00, 856.45it/s]
+[data] loaded 19321 samples (skipped: 0 missing opcode file, 0 too short, 0 bad label)
+[data] split sizes: train=0 val=0 test=19321
+[inference] paired 19321 samples by sha256 (clean=19321, perturbed=19321, missing_in_perturbed_dir=0, label_mismatches=0)
+[loaded] ./checkpoints/classifier/best.pt
+[bos] WARNING: vocab has no bos_id. Falling back to pad_id = 0
+[loaded] ./checkpoints/vae_best.pt
+[inference] --limit=250 -> running on 250/19321 available samples
+[inference]: 100%|██████████████████████████████████████████████████████████████████████████████| 250/250 [04:21<00:00,  1.05s/it]
+
+=== inference summary - MALICIOUS ONLY (purification=vae_only) ===
+  n_samples               : 148
+  purification_method     : vae_only
+  detection_rate_clean    : 0.9662
+  detection_rate_perturbed_no_purification: 0.1284
+  detection_rate_after_purification: 0.7297
+  detection_rate_delta_purified_minus_perturbed: 0.6014
+  detection_rate_clean_after_purification_no_attack: 0.8378
+  detection_rate_delta_clean_purified_minus_clean: -0.1284
+  avg_confidence_clean    : 0.9895
+  avg_confidence_perturbed: 0.8283
+  avg_confidence_purified : 0.9480
+  avg_confidence_clean_purified: 0.9774
+  n_flipped_by_purification: 103
+  n_recovered_benign_to_malicious: 96
+  n_broken_malicious_to_benign: 7
+  n_flipped_clean_by_purification_no_attack: 25
+  n_broken_clean_malicious_to_benign_no_attack: 22
+
+
+=== inference summary - BENIGN ONLY (purification=vae_only) ===
+  n_samples               : 102
+  purification_method     : vae_only
+  false_positive_rate_clean: 0.0000
+  false_positive_rate_perturbed_no_purification: 0.0000
+  false_positive_rate_after_purification: 0.3039
+  false_positive_rate_delta_purified_minus_perturbed: 0.3039
+  false_positive_rate_clean_after_purification_no_attack: 0.3235
+  false_positive_rate_delta_clean_purified_minus_clean: 0.3235
+  avg_confidence_clean    : 0.9859
+  avg_confidence_perturbed: 0.9859
+  avg_confidence_purified : 0.9568
+  avg_confidence_clean_purified: 0.9584
+  n_flipped_by_purification: 31
+  n_new_false_positives_from_purification: 31
+  n_false_positives_fixed_by_purification: 0
+  n_flipped_clean_by_purification_no_attack: 33
+  n_new_false_positives_from_purification_no_attack: 33
+
+
+=== inference summary - OVERALL, both classes (purification=vae_only) ===
+  n_samples               : 250
+  n_malicious             : 148
+  n_benign                : 102
+  purification_method     : vae_only
+  accuracy_clean          : 0.9800
+  accuracy_perturbed_no_purification: 0.4840
+  accuracy_after_purification: 0.7160
+  accuracy_delta_purified_minus_perturbed: 0.2320
+  accuracy_clean_after_purification_no_attack: 0.7720
+  accuracy_delta_clean_purified_minus_clean: -0.2080
+  avg_confidence_clean    : 0.9880
+  avg_confidence_perturbed: 0.8926
+  avg_confidence_purified : 0.9516
+  avg_confidence_clean_purified: 0.9696
+  n_flipped_by_purification: 134
+  n_flipped_to_malicious  : 127
+  n_flipped_to_benign     : 7
+  n_flipped_clean_by_purification_no_attack: 58
+  n_flipped_to_malicious_no_attack: 36
+  n_flipped_to_benign_no_attack: 22
+  results_path            : ./logs/inference_results.jsonl
+
+(.venv) ibrahem@knights-lab-m2:~/projects/D-MOP/purification$ 

@@ -1,0 +1,5 @@
+Setting,Mal det. after,Benign FPR after,Clean acc after,Overall after
+VAE-only,0.853,0.340,0.794,0.770
+Diff run 1,0.828,0.405,0.732,0.728
+Diff run 2,0.832,0.409,0.724,0.728
+Diff run 3 (best of the three),0.856,0.391,0.714,0.750

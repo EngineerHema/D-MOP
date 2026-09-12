@@ -1,0 +1,9 @@
+Metric,Pattern,End (~ep 37)
+hard/val_benign,Stuck / noisy 0.24–0.38,~0.29
+hard/val_malicious,"Strong, stable",~0.90
+hard/train_benign,Flat ~0.53–0.55,~0.55
+hard/train_malicious,High ~0.85,~0.86
+soft/benign,Excellent,~0.98
+soft/malicious,Good,~0.81
+token_acc/val,Flat,~0.32
+gumbel_cls_weight,Stays 0.5 through ep 37,switch may not fully engage

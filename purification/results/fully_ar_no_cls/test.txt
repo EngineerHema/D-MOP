@@ -1,0 +1,5 @@
+Metric,Clean,Attacked (no purif.),After VAE,Δ
+Overall accuracy,0.980,0.484,0.748,+0.264 vs attack−0.232 vs clean
+Malicious detection rate,0.966,0.128,0.804,+0.676 recovery
+Benign false-positive rate,0.000,0.000,0.333 (attacked)0.412 (clean),Large damage
+Flips caused by VAE,–,–,140 / 250,Mostly → malicious

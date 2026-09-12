@@ -1,0 +1,77 @@
+=== epoch 17 ===
+  train_loss              : 49.9212
+  train_token_acc         : 0.2928
+  train_tok_acc_benign    : 0.3105
+  train_tok_acc_malicious : 0.2730
+  val_loss                : 2.8004
+  val_token_acc           : 0.3046
+  train_cls_loss          : 2.3739
+  train_cls_acc_overall   : 0.8825
+  train_cls_acc_benign    : 0.9788
+  train_cls_acc_malicious : 0.7857
+  train_hard_cls_acc_benign: 0.6363
+  train_hard_cls_acc_malicious: 0.7727
+  val_hard_cls_acc_benign : 0.3677
+  val_hard_cls_acc_malicious: 0.7988
+
+  [per-class] tok_acc       B=0.3105  M=0.2730
+  [soft]      cls_acc_on_recon  B=0.9788  M=0.7857
+  [hard-train]cls_acc_on_recon  B=0.6363  M=0.7727  (subsampled)
+  [hard-val]  cls_acc_on_recon  B=0.3677  M=0.7988
+  [gumbel]    tau=0.6242  hard=True  gumbel_w=1.00  (switch@8)
+[vae] epoch 18/60: 100%|█| 2554/2554 [03:07<00:00, 13.62it/s, cls_acc=0.875, cls_loss=1.08, hard=1, kl=4.77, kl_w=0.005, loss=39, reco
+
+=== epoch 18 ===
+  train_loss              : 49.4287
+  train_token_acc         : 0.2944
+  train_tok_acc_benign    : 0.3127
+  train_tok_acc_malicious : 0.2744
+  val_loss                : 2.8241
+  val_token_acc           : 0.2971
+  train_cls_loss          : 2.3346
+  train_cls_acc_overall   : 0.8835
+  train_cls_acc_benign    : 0.9797
+  train_cls_acc_malicious : 0.7867
+  train_hard_cls_acc_benign: 0.6072
+  train_hard_cls_acc_malicious: 0.7530
+  val_hard_cls_acc_benign : 0.4882
+  val_hard_cls_acc_malicious: 0.7816
+
+  [per-class] tok_acc       B=0.3127  M=0.2744
+  [soft]      cls_acc_on_recon  B=0.9797  M=0.7867
+  [hard-train]cls_acc_on_recon  B=0.6072  M=0.7530  (subsampled)
+  [hard-val]  cls_acc_on_recon  B=0.4882  M=0.7816
+  [gumbel]    tau=0.6071  hard=True  gumbel_w=1.00  (switch@8)
+[vae] epoch 19/60: 100%|█| 2554/2554 [03:07<00:00, 13.65it/s, cls_acc=0.917, cls_loss=1.93, hard=1, kl=4.15, kl_w=0.005, loss=51.6, re
+
+=== epoch 19 ===
+  train_loss              : 49.1235
+  train_token_acc         : 0.2935
+  train_tok_acc_benign    : 0.3110
+  train_tok_acc_malicious : 0.2742
+  val_loss                : 2.8202
+  val_token_acc           : 0.2955
+  train_cls_loss          : 2.3080
+  train_cls_acc_overall   : 0.8860
+  train_cls_acc_benign    : 0.9795
+  train_cls_acc_malicious : 0.7920
+  train_hard_cls_acc_benign: 0.6002
+  train_hard_cls_acc_malicious: 0.7623
+  val_hard_cls_acc_benign : 0.5197
+  val_hard_cls_acc_malicious: 0.7831
+
+  [per-class] tok_acc       B=0.3110  M=0.2742
+  [soft]      cls_acc_on_recon  B=0.9795  M=0.7920
+  [hard-train]cls_acc_on_recon  B=0.6002  M=0.7623  (subsampled)
+  [hard-val]  cls_acc_on_recon  B=0.5197  M=0.7831
+  [gumbel]    tau=0.5905  hard=True  gumbel_w=1.00  (switch@8)
+[early stop] no improvement in 12 epochs, stopping.
+
+
+=== vae training complete ===
+  best_val_token_acc      : 0.3090
+  best_selection_metric   : 0.6988
+  final_test_loss         : 2.8261
+  final_test_token_acc    : 0.2988
+  final_test_hard_cls_acc_benign: 0.5366
+  final_test_hard_cls_acc_malicious: 0.7831
