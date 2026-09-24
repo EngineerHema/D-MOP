@@ -1,29 +1,72 @@
 """
-Inference pipeline: clean + perturbed -> classify -> purify -> classify again.
+Inference: clean + perturbed -> classify -> (optional purify) -> classify again.
 
-Supports:
-  - HF streaming attacks (BMOP_test2)
-  - Local attacks (GA / RL / random_swap) via data.perturbed_opcode_dir
-  - Confidence gate: per-sample choice between purified and classifier-only
+Methods:
+  vae_only | vae_diffusion | dae_only | discrete_diff
+  rs_opcode          — randomized ablation smoothing only (no generative purify)
+  discrete_then_rs   — discrete_diff purify, then RS vote on purified sequence
+  vae_then_rs        — VAE purify, then RS vote on purified sequence
 
 ============================================================
 HOW TO RUN
 ============================================================
+# Randomized smoothing only (needs rs_opcode_best.pt)
+python inference.py --config configs/inference_config.yaml \\
+  --purification-method rs_opcode --limit 500
 
-# BMOP (HF) — leave perturbed_opcode_dir commented/null
-python inference.py --config configs/inference_config.yaml \
+# Discrete then RS
+python inference.py --config configs/inference_config.yaml \\
+  --purification-method discrete_then_rs --t-start 45 --limit 500
+
+# VAE then RS
+python inference.py --config configs/inference_config.yaml \\
+  --purification-method vae_then_rs --limit 500
+
+# RS with VAE escalation on uncertain "benign" calls only
+python inference.py --config configs/inference_config.yaml \\
+  --purification-method rs_escalate_vae --limit 500
+
+# Classic generative
+python inference.py --config configs/inference_config.yaml \\
+  --purification-method discrete_diff --t-start 45 --limit 500
+python inference.py --config configs/inference_config.yaml \\
   --purification-method vae_only --limit 500
 
-# Genetic
-#   set: perturbed_opcode_dir: ./black_box_attacked_datasets/GA_test
-python inference.py --config configs/inference_config.yaml \
-  --purification-method vae_only --limit 500
+============================================================
+GATING
+============================================================
+The gate decides, per-sample, whether to trust the plain classifier's
+prediction on the (unpurified) perturbed input, or to fall back to the
+purified / RS-vote prediction:
 
-# RL
-#   set: perturbed_opcode_dir: ./black_box_attacked_datasets/RL_test
-python inference.py --config configs/inference_config.yaml \
-  --purification-method vae_only --limit 500
+  - If gating is OFF, the purified/RS-vote prediction is always used
+    (this is the old un-gated behavior).
+  - If gating is ON: when the classifier's own confidence on the
+    perturbed input is >= gate_conf_threshold, that classifier prediction
+    is trusted directly (no purification needed for this sample).
+    Otherwise, the purified/RS-vote prediction is used.
 
+Toggle via config (purification.use_gating / purification.gate_conf_threshold)
+or via CLI (--disable-gating / --gate-conf-threshold).
+
+NOTE: this gate trusts the plain classifier's confidence on the *perturbed*
+(un-purified) input. Under an evasion attack that confidence is exactly what
+the attacker is optimizing against — a sample can be confidently misclassified
+on purpose. So use_gating defaults to OFF; only turn it on if you've verified
+it helps on your attack set.
+
+============================================================
+RS ESCALATION (rs_escalate_vae)
+============================================================
+A cascade instead of a single fixed pipeline: run the cheap RS vote first
+(same as rs_opcode). Only for samples RS calls "benign" with confidence below
+escalate_uncertain_max (a borderline call) do we spend the extra cost of
+VAE-purifying and re-voting with RS; that second opinion only overrides to
+"malicious" if its own confidence is >= escalate_conf_threshold. This aims to
+recover some of what plain RS misses without inheriting the VAE's much higher
+false-positive rate on samples RS was already confident about.
+Tune via purification.escalate_uncertain_max / escalate_conf_threshold, or
+--escalate-uncertain-max / --escalate-conf-threshold.
 ============================================================
 """
 
@@ -48,55 +91,93 @@ from data import (
 from models import VAE, DiffusionPurifier
 from utils import print_metrics
 
+try:
+    from models_dae import DAE
+except ImportError:
+    DAE = None
+
+try:
+    from models_discrete_diff import MaskedDiscreteDiffusion
+except ImportError:
+    MaskedDiscreteDiffusion = None
+
+try:
+    from rs_opcode import smoothed_predict
+except ImportError:
+    smoothed_predict = None
+
 LABELS = {0: "benign", 1: "malicious"}
-VALID_METHODS = ("vae_only", "vae_diffusion")
+VALID_METHODS = (
+    "vae_only",
+    "vae_diffusion",
+    "dae_only",
+    "discrete_diff",
+    "rs_opcode",
+    "discrete_then_rs",
+    "vae_then_rs",
+    "rs_escalate_vae",
+)
 
 
 def load_model_weights(model, path, device):
     checkpoint = torch.load(path, map_location=device)
-    model.load_state_dict(checkpoint["model_state_dict"])
+    state = checkpoint.get("model_state_dict", checkpoint)
+    model.load_state_dict(state)
     print(f"[loaded] {path}")
     return model
 
 
 def import_class(dotted_path):
     module_path, class_name = dotted_path.rsplit(".", 1)
-    module = importlib.import_module(module_path)
-    return getattr(module, class_name)
+    return getattr(importlib.import_module(module_path), class_name)
 
 
 def add_source_dir_to_path(source_dir):
     source_dir = os.path.abspath(os.path.expanduser(source_dir))
     if not os.path.isdir(source_dir):
-        raise FileNotFoundError(
-            f"classifier.source_dir={source_dir!r} does not exist"
-        )
+        raise FileNotFoundError(f"classifier.source_dir={source_dir!r} does not exist")
     if source_dir not in sys.path:
         sys.path.insert(0, source_dir)
 
 
-def build_classifier(cfg, vocab, device):
-    source_dir = cfg.classifier.get("source_dir") if hasattr(cfg.classifier, "get") \
-        else getattr(cfg.classifier, "source_dir", None)
+def build_classifier_from_ckpt(cfg_cls, vocab, device, checkpoint_path):
+    source_dir = (
+        cfg_cls.get("source_dir")
+        if hasattr(cfg_cls, "get")
+        else getattr(cfg_cls, "source_dir", None)
+    )
     if source_dir:
         add_source_dir_to_path(source_dir)
-
-    cls_cfg = load_config(cfg.classifier.config_path)
-    ClassifierClass = import_class(cfg.classifier.model_class)
-
+    cls_cfg = load_config(cfg_cls.config_path)
+    ClassifierClass = import_class(cfg_cls.model_class)
     from config import ModelConfig
+
     model_section = cls_cfg.model
-    model_kwargs = dict(model_section.items()) if hasattr(model_section, "items") else dict(model_section)
+    model_kwargs = (
+        dict(model_section.items()) if hasattr(model_section, "items") else dict(model_section)
+    )
     model_kwargs["vocab_size"] = vocab.size
     model_cfg = ModelConfig(**model_kwargs)
-
     if vocab.pad_id != 0:
-        raise ValueError("vocab.pad_id must be 0 for CNNLSTMClassifier")
-
+        raise ValueError("vocab.pad_id must be 0")
     model = ClassifierClass(model_cfg).to(device)
-    load_model_weights(model, cfg.classifier.checkpoint_path, device)
+    load_model_weights(model, checkpoint_path, device)
     model.eval()
     return model
+
+
+def build_classifier(cfg, vocab, device):
+    """
+    Convenience wrapper around build_classifier_from_ckpt: builds the plain
+    (non-purification) classifier straight from the inference config's
+    `classifier:` section. Used by external scripts — e.g.
+    generate_experimental_attacks.py — that only need something to score
+    candidate perturbations against (GA/RL attacks, only-correct-clean
+    filtering) without loading any VAE/DAE/diffusion/RS purification models.
+    """
+    return build_classifier_from_ckpt(
+        cfg.classifier, vocab, device, cfg.classifier.checkpoint_path
+    )
 
 
 def classify(classifier, token_ids):
@@ -108,123 +189,198 @@ def classify(classifier, token_ids):
 
 
 def resolve_purification_method(cfg, cli_override):
-    method = cli_override or cfg.get("purification", {}).get("method", "vae_diffusion")
+    method = cli_override or cfg.get("purification", {}).get("method", "vae_only")
     if method not in VALID_METHODS:
         raise ValueError(f"method must be one of {VALID_METHODS}, got {method!r}")
     return method
 
 
-def run_purification(method, vae, diffusion, ids, purify_steps):
+def run_purification(method, vae, dae, disc_diff, diffusion, ids, purify_steps, t_start):
+    """Returns purified token ids. For rs_opcode, returns ids unchanged (vote is separate)."""
     with torch.no_grad():
-        mu, logvar = vae.encoder(ids)
-        z = vae.reparameterize(mu, logvar)
-        if method == "vae_diffusion":
-            z = diffusion.purify(z, n_steps=purify_steps)
-        recon_logits = vae.decoder(z)
-        purified_ids = recon_logits.argmax(dim=-1)
-    return purified_ids
+        if method in ("rs_opcode",):
+            return ids
+        if method in ("discrete_diff", "discrete_then_rs"):
+            return disc_diff.purify(ids, t_start=t_start)
+        if method == "dae_only":
+            logits, _ = dae(ids, teacher_forcing_ratio=0.0)
+            return logits.argmax(dim=-1)
+        if method in ("vae_only", "vae_diffusion", "vae_then_rs"):
+            mu, logvar = vae.encoder(ids)
+            z = vae.reparameterize(mu, logvar)
+            if method == "vae_diffusion":
+                z = diffusion.purify(z, n_steps=purify_steps)
+            recon_logits = vae.decoder(z, target_ids=None, teacher_forcing_ratio=0.0)
+            return recon_logits.argmax(dim=-1)
+        raise ValueError(method)
 
 
-def apply_confidence_gate(
-    pred_perturbed, conf_perturbed,
-    pred_purified, conf_purified,
-    use_gate,
-    mal_min_conf,
-    benign_min_conf,
+def classify_maybe_rs(classifier, rs_classifier, ids, pad_id, method, rs_n, rs_p):
+    """
+    If method uses RS on this tensor, use smoothed_predict with rs_classifier
+    (falls back to classifier if rs model not loaded).
+    """
+    use_rs = method in (
+        "rs_opcode",
+        "discrete_then_rs",
+        "vae_then_rs",
+        "rs_escalate_vae",
+    )
+    if use_rs:
+        if smoothed_predict is None:
+            raise ImportError("rs_opcode.smoothed_predict required")
+        model = rs_classifier if rs_classifier is not None else classifier
+        pred, probs, _ = smoothed_predict(
+            model, ids, pad_id, ablation_prob=rs_p, n_votes=rs_n
+        )
+        return pred, probs
+    return classify(classifier, ids)
+
+
+def purify_and_classify(
+    method,
+    classifier,
+    rs_classifier,
+    vae,
+    dae,
+    disc_diff,
+    diffusion,
+    ids,
+    pad_id,
+    purify_steps,
+    t_start,
+    rs_n,
+    rs_p,
+    escalate_uncertain_max,
+    escalate_conf_threshold,
 ):
     """
-    Decide final prediction per sample.
-    Default = purified.
-    Override to classifier-only (perturbed) when purification looks like a weak FP.
+    Runs one input through the chosen method and returns (pur_ids, pred, prob).
+
+    For "rs_escalate_vae": start from a cheap RS vote on the *raw* (un-purified)
+    ids — this is the same base decision as plain rs_opcode. Only if that vote
+    says "benign" with confidence BELOW escalate_uncertain_max (i.e. it's a
+    borderline call, a real candidate for a missed evasion) do we spend the
+    extra cost of VAE-purifying the sample and re-voting with RS on top. We
+    only accept that second opinion's "malicious" verdict if its confidence is
+    >= escalate_conf_threshold. This targets exactly the subset RS is unsure
+    about, so samples RS is already confidently correct on (most benign
+    traffic) are never touched by the VAE's higher false-positive rate.
     """
-    if not use_gate:
-        return pred_purified, "purified"
+    if method == "rs_escalate_vae":
+        pred_u, prob_u = classify_maybe_rs(
+            classifier, rs_classifier, ids, pad_id, "rs_opcode", rs_n, rs_p
+        )
+        pur_ids = ids
+        is_benign = pred_u.item() == 0
+        conf = prob_u.max().item()
+        if is_benign and conf < escalate_uncertain_max:
+            vae_ids = run_purification(
+                "vae_only", vae, dae, disc_diff, diffusion, ids, purify_steps, t_start
+            )
+            pred_v, prob_v = classify_maybe_rs(
+                classifier, rs_classifier, vae_ids, pad_id, "rs_opcode", rs_n, rs_p
+            )
+            if pred_v.item() == 1 and prob_v.max().item() >= escalate_conf_threshold:
+                pred_u, prob_u, pur_ids = pred_v, prob_v, vae_ids
+        return pur_ids, pred_u, prob_u
 
-    # Case: purification flips benign -> malicious with low confidence
-    if (
-        pred_purified == "malicious"
-        and conf_purified < mal_min_conf
-        and pred_perturbed == "benign"
-        and conf_perturbed >= benign_min_conf
-    ):
-        return pred_perturbed, "perturbed_gate"
+    pur_ids = run_purification(
+        method, vae, dae, disc_diff, diffusion, ids, purify_steps, t_start
+    )
+    pred_u, prob_u = classify_maybe_rs(
+        classifier, rs_classifier, pur_ids, pad_id, method, rs_n, rs_p
+    )
+    return pur_ids, pred_u, prob_u
 
-    # Default: trust purification
-    return pred_purified, "purified"
+
+def apply_gates(p_lab, conf_p, u_lab, conf_u, use_gating, conf_threshold, method):
+    """
+    Gate decision:
+      - purified_src is what we fall back to: the RS-vote label for
+        rs_opcode, otherwise the purified-and-reclassified label.
+      - If gating is disabled, always trust purified_src (old un-gated
+        behavior — every sample goes through the purifier/RS vote).
+      - If gating is enabled: trust the plain classifier's own prediction
+        on the (unpurified) perturbed input directly whenever its
+        confidence is >= conf_threshold. Only fall back to the purifier
+        when the classifier itself isn't confident.
+    """
+    purified_src = (
+        "rs_vote" if method in ("rs_opcode", "rs_escalate_vae") else "purified"
+    )
+
+    if not use_gating:
+        return u_lab, purified_src
+
+    if conf_p >= conf_threshold:
+        return p_lab, "cls_confident"
+
+    return u_lab, purified_src
 
 
 def build_side_data_cfg(base_data_cfg, use_hf_streaming, local_dir=None, hf_category=None):
     data_cfg = copy.deepcopy(base_data_cfg)
-
     try:
         data_cfg["use_hf_streaming"] = use_hf_streaming
     except TypeError:
         data_cfg.use_hf_streaming = use_hf_streaming
-
     if use_hf_streaming:
         if not hf_category:
-            raise ValueError("use_hf_streaming=true requires hf_category")
+            raise ValueError("need hf_category")
         try:
             data_cfg["hf_opcode_categories"] = [hf_category]
         except TypeError:
             data_cfg.hf_opcode_categories = [hf_category]
     else:
         if not local_dir:
-            raise ValueError("use_hf_streaming=false requires local_dir")
+            raise ValueError("need local_dir")
         try:
             data_cfg["opcode_dirs"] = [local_dir]
             data_cfg["hf_opcode_categories"] = None
         except TypeError:
             data_cfg.opcode_dirs = [local_dir]
             data_cfg.hf_opcode_categories = None
-
-        has_manifest_paths = False
         try:
-            has_manifest_paths = bool(data_cfg.get("manifest_paths"))
+            has_mp = bool(data_cfg.get("manifest_paths"))
         except Exception:
-            has_manifest_paths = bool(getattr(data_cfg, "manifest_paths", None))
-
-        if not has_manifest_paths:
-            hf_manifests = None
+            has_mp = bool(getattr(data_cfg, "manifest_paths", None))
+        if not has_mp:
             try:
-                hf_manifests = data_cfg.get("hf_manifest_files")
+                hf_m = data_cfg.get("hf_manifest_files")
             except Exception:
-                hf_manifests = getattr(data_cfg, "hf_manifest_files", None)
-            if hf_manifests:
+                hf_m = getattr(data_cfg, "hf_manifest_files", None)
+            if hf_m:
                 try:
-                    data_cfg["manifest_paths"] = list(hf_manifests)
+                    data_cfg["manifest_paths"] = list(hf_m)
                 except TypeError:
-                    data_cfg.manifest_paths = list(hf_manifests)
-
+                    data_cfg.manifest_paths = list(hf_m)
     return data_cfg
 
 
 def get_raw_rows(dataset):
     if isinstance(dataset, OpcodeDataset):
-        rows = []
-        for mnemonics, label, sha256 in dataset.samples:
-            rows.append((label, sha256, (lambda m=mnemonics: m)))
-        return rows
-
+        return [
+            (label, sha256, (lambda m=mnemonics: m))
+            for mnemonics, label, sha256 in dataset.samples
+        ]
     if isinstance(dataset, OpcodeDatasetLazy):
         rows = []
         for opcode_source, label, sha256 in dataset.indexed:
             def _resolve(opcode_source=opcode_source, sha256=sha256):
-                opcode_path = _opcode_path(opcode_source, sha256)
-                with open(opcode_path) as f:
+                with open(_opcode_path(opcode_source, sha256)) as f:
                     records = json.load(f)
                 return [r["mnemonic"] for r in records if "mnemonic" in r]
             rows.append((label, sha256, _resolve))
         return rows
-
-    raise TypeError(f"Unknown dataset type {type(dataset).__name__}")
+    raise TypeError(type(dataset).__name__)
 
 
 def flip_counts_generic(results_subset, flipped_key, direction_key):
     n_flipped = sum(1 for r in results_subset if r[flipped_key])
-    n_to_malicious = sum(1 for r in results_subset if r[direction_key] == "benign_to_malicious")
-    n_to_benign = sum(1 for r in results_subset if r[direction_key] == "malicious_to_benign")
-    return n_flipped, n_to_malicious, n_to_benign
+    n_to_mal = sum(1 for r in results_subset if r[direction_key] == "benign_to_malicious")
+    n_to_ben = sum(1 for r in results_subset if r[direction_key] == "malicious_to_benign")
+    return n_flipped, n_to_mal, n_to_ben
 
 
 def force_test_split(data_cfg):
@@ -246,6 +402,38 @@ def main():
     parser.add_argument("--config", default="configs/inference_config.yaml")
     parser.add_argument("--purification-method", choices=VALID_METHODS, default=None)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--t-start",
+        type=int,
+        default=None,
+        help="discrete_diff mask strength (lower = gentler)",
+    )
+    parser.add_argument("--rs-votes", type=int, default=None)
+    parser.add_argument("--rs-ablation-prob", type=float, default=None)
+    parser.add_argument(
+        "--disable-gating",
+        action="store_true",
+        help="turn off confidence gating; always use the purified/RS-vote prediction",
+    )
+    parser.add_argument(
+        "--gate-conf-threshold",
+        type=float,
+        default=None,
+        help="min classifier confidence on the perturbed input to skip purification",
+    )
+    parser.add_argument(
+        "--escalate-uncertain-max",
+        type=float,
+        default=None,
+        help="rs_escalate_vae: only escalate to VAE+RS when the base RS 'benign' "
+        "confidence is below this",
+    )
+    parser.add_argument(
+        "--escalate-conf-threshold",
+        type=float,
+        default=None,
+        help="rs_escalate_vae: min VAE+RS confidence required to override to malicious",
+    )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
@@ -253,268 +441,344 @@ def main():
     method = resolve_purification_method(cfg, args.purification_method)
     print(f"[inference] purification method = {method}")
 
-    # Confidence gate settings
     pur_cfg = cfg.get("purification", {})
-    use_gate = bool(pur_cfg.get("use_confidence_gate", False))
-    mal_min_conf = float(pur_cfg.get("gate_purified_mal_min_conf", 0.90))
-    benign_min_conf = float(pur_cfg.get("gate_perturbed_benign_min_conf", 0.95))
-    print(f"[gate] enabled={use_gate} mal_min={mal_min_conf} benign_min={benign_min_conf}")
+
+    use_gating = bool(pur_cfg.get("use_gating", False))
+    if args.disable_gating:
+        use_gating = False
+    gate_conf_threshold = (
+        args.gate_conf_threshold
+        if args.gate_conf_threshold is not None
+        else float(pur_cfg.get("gate_conf_threshold", 0.9))
+    )
+    print(f"[gate] use_gating={use_gating} conf_threshold={gate_conf_threshold}")
+
+    escalate_uncertain_max = (
+        args.escalate_uncertain_max
+        if args.escalate_uncertain_max is not None
+        else float(pur_cfg.get("escalate_uncertain_max", 0.80))
+    )
+    escalate_conf_threshold = (
+        args.escalate_conf_threshold
+        if args.escalate_conf_threshold is not None
+        else float(pur_cfg.get("escalate_conf_threshold", 0.98))
+    )
+    if method == "rs_escalate_vae":
+        print(
+            f"[escalate] uncertain_max={escalate_uncertain_max} "
+            f"conf_threshold={escalate_conf_threshold}"
+        )
+
+    rs_sec = cfg.get("rs_opcode") or {}
+    rs_n = args.rs_votes or int(rs_sec.get("n_votes", 32))
+    rs_p = args.rs_ablation_prob or float(rs_sec.get("ablation_prob", 0.25))
+    if method in ("rs_opcode", "discrete_then_rs", "vae_then_rs"):
+        print(f"[rs] n_votes={rs_n} ablation_prob={rs_p}")
 
     vocab = Vocab(cfg.data.vocab_path)
-    use_hf_streaming = bool(cfg.data.get("use_hf_streaming", False))
-    perturbed_opcode_dir = cfg.data.get("perturbed_opcode_dir", None)
+    use_hf = bool(cfg.data.get("use_hf_streaming", False))
+    pert_dir = cfg.data.get("perturbed_opcode_dir", None)
 
-    # ---------- Clean side ----------
-    if use_hf_streaming:
-        clean_hf_category = cfg.data.get("clean_hf_category")
-        if not clean_hf_category:
-            raise ValueError("need data.clean_hf_category")
-        clean_opcode_dir = None
-        print(f"[inference] clean source = HF category {clean_hf_category!r}")
+    if use_hf:
+        clean_cat = cfg.data.get("clean_hf_category")
+        if not clean_cat:
+            raise ValueError("need clean_hf_category")
+        print(f"[inference] clean = HF {clean_cat!r}")
+        clean_cfg = force_test_split(
+            build_side_data_cfg(cfg.data, True, hf_category=clean_cat)
+        )
     else:
-        clean_hf_category = None
-        clean_opcode_dir = cfg.data.get("clean_opcode_dir") or (
+        clean_dir = cfg.data.get("clean_opcode_dir") or (
             cfg.data.opcode_dirs[0] if cfg.data.get("opcode_dirs") else None
         )
-        print(f"[inference] clean source = local dir {clean_opcode_dir!r}")
+        print(f"[inference] clean = local {clean_dir!r}")
+        clean_cfg = force_test_split(
+            build_side_data_cfg(cfg.data, False, local_dir=clean_dir)
+        )
 
-    clean_data_cfg = build_side_data_cfg(
-        cfg.data, use_hf_streaming,
-        local_dir=clean_opcode_dir, hf_category=clean_hf_category,
-    )
-    clean_data_cfg = force_test_split(clean_data_cfg)
-    clean_datasets, _ = build_datasets(clean_data_cfg)
-    clean_rows = get_raw_rows(clean_datasets["test"])
+    clean_rows = get_raw_rows(build_datasets(clean_cfg)[0]["test"])
 
-    # ---------- Perturbed side ----------
-    if perturbed_opcode_dir:
-        print(f"[inference] perturbed source = LOCAL dir {perturbed_opcode_dir!r}")
-        perturbed_data_cfg = build_side_data_cfg(
-            cfg.data, use_hf_streaming=False,
-            local_dir=perturbed_opcode_dir, hf_category=None,
+    if pert_dir:
+        print(f"[inference] perturbed = LOCAL {pert_dir!r}")
+        pert_cfg = force_test_split(
+            build_side_data_cfg(cfg.data, False, local_dir=pert_dir)
         )
     else:
-        if not use_hf_streaming:
-            raise ValueError("No perturbed source configured")
-        perturbed_hf_category = cfg.data.get("perturbed_hf_category")
-        if not perturbed_hf_category:
-            raise ValueError("need data.perturbed_hf_category")
-        print(f"[inference] perturbed source = HF category {perturbed_hf_category!r}")
-        perturbed_data_cfg = build_side_data_cfg(
-            cfg.data, use_hf_streaming=True,
-            local_dir=None, hf_category=perturbed_hf_category,
+        if not use_hf:
+            raise ValueError("No perturbed source")
+        pcat = cfg.data.get("perturbed_hf_category")
+        if not pcat:
+            raise ValueError("need perturbed_hf_category")
+        print(f"[inference] perturbed = HF {pcat!r}")
+        pert_cfg = force_test_split(
+            build_side_data_cfg(cfg.data, True, hf_category=pcat)
         )
 
-    perturbed_data_cfg = force_test_split(perturbed_data_cfg)
-    perturbed_datasets, _ = build_datasets(perturbed_data_cfg)
-    perturbed_rows = get_raw_rows(perturbed_datasets["test"])
-
-    # ---------- Pair by sha256 ----------
-    perturbed_by_sha = {
-        sha256: (label, get_mn)
-        for label, sha256, get_mn in perturbed_rows
-    }
-    paired_samples = []
-    missing = label_mismatch = 0
-    for label, sha256, get_clean in clean_rows:
-        match = perturbed_by_sha.get(sha256)
-        if match is None:
+    pert_rows = get_raw_rows(build_datasets(pert_cfg)[0]["test"])
+    by_sha = {sha: (lab, g) for lab, sha, g in pert_rows}
+    paired, missing, mismatch = [], 0, 0
+    for lab, sha, gc in clean_rows:
+        m = by_sha.get(sha)
+        if m is None:
             missing += 1
             continue
-        p_label, get_pert = match
-        if p_label != label:
-            label_mismatch += 1
+        pl, gp = m
+        if pl != lab:
+            mismatch += 1
             continue
-        paired_samples.append((get_clean, get_pert, label, sha256))
+        paired.append((gc, gp, lab, sha))
+    print(f"[inference] paired={len(paired)} missing={missing} mismatch={mismatch}")
 
-    print(
-        f"[inference] paired {len(paired_samples)} samples "
-        f"(clean={len(clean_rows)}, perturbed={len(perturbed_rows)}, "
-        f"missing={missing}, label_mismatches={label_mismatch})"
+    # Standard classifier (clean metrics + non-RS paths)
+    classifier = build_classifier_from_ckpt(
+        cfg.classifier, vocab, device, cfg.classifier.checkpoint_path
     )
 
-    # ---------- Models ----------
-    classifier = build_classifier(cfg, vocab, device)
+    # Optional RS-trained classifier
+    rs_classifier = None
+    need_rs = method in (
+        "rs_opcode",
+        "discrete_then_rs",
+        "vae_then_rs",
+        "rs_escalate_vae",
+    )
+    if need_rs:
+        rs_ckpt = (cfg.get("rs_opcode") or {}).get(
+            "checkpoint_path", "./checkpoints/rs_opcode_best.pt"
+        )
+        if os.path.isfile(rs_ckpt):
+            rs_classifier = build_classifier_from_ckpt(
+                cfg.classifier, vocab, device, rs_ckpt
+            )
+            print(f"[inference] RS classifier loaded from {rs_ckpt}")
+        else:
+            print(
+                f"[warn] {rs_ckpt} missing — RS will use standard classifier "
+                "(test-time ablation only, weaker)"
+            )
 
     bos_id = getattr(vocab, "bos_id", None) or vocab.pad_id
-    if getattr(vocab, "bos_id", None) is None:
-        print(f"[bos] WARNING: falling back to pad_id = {bos_id}")
-
-    vae_cfg = load_config(cfg.vae.config_path)
-    vae = VAE(vocab.size, vocab.pad_id, bos_id, vae_cfg).to(device)
-    load_model_weights(vae, cfg.vae.checkpoint_path, device)
-    vae.eval()
-
-    diffusion = None
+    vae = dae = disc_diff = diffusion = None
     purify_steps = None
-    if method == "vae_diffusion":
-        diff_cfg = load_config(cfg.diffusion.config_path)
-        diffusion = DiffusionPurifier(diff_cfg).to(device)
-        load_model_weights(diffusion, cfg.diffusion.checkpoint_path, device)
-        diffusion.eval()
-        purify_steps = cfg.diffusion.get("purify_steps") or diff_cfg.purification.purify_steps
+    t_start = 35
 
-    # ---------- Run ----------
-    os.makedirs(os.path.dirname(cfg.output.results_path), exist_ok=True)
+    need_vae = method in ("vae_only", "vae_diffusion", "vae_then_rs", "rs_escalate_vae")
+    need_disc = method in ("discrete_diff", "discrete_then_rs")
+    need_dae = method == "dae_only"
+
+    if need_vae:
+        vae_cfg = load_config(cfg.vae.config_path)
+        vae = VAE(vocab.size, vocab.pad_id, bos_id, vae_cfg).to(device)
+        load_model_weights(vae, cfg.vae.checkpoint_path, device)
+        vae.eval()
+        if method == "vae_diffusion":
+            dcfg = load_config(cfg.diffusion.config_path)
+            diffusion = DiffusionPurifier(dcfg).to(device)
+            load_model_weights(diffusion, cfg.diffusion.checkpoint_path, device)
+            diffusion.eval()
+            purify_steps = cfg.diffusion.get("purify_steps") or 40
+
+    if need_dae:
+        if DAE is None:
+            raise ImportError("models_dae.DAE required")
+        sec = cfg.get("dae") or cfg.get("vae")
+        dae = DAE(
+            vocab.size, vocab.pad_id, bos_id, load_config(sec.get("config_path"))
+        ).to(device)
+        load_model_weights(dae, sec.get("checkpoint_path"), device)
+        dae.eval()
+
+    if need_disc:
+        if MaskedDiscreteDiffusion is None:
+            raise ImportError("models_discrete_diff required")
+        dd = cfg.get("discrete_diff")
+        if not dd:
+            raise ValueError("need discrete_diff: in config")
+        dcfg = load_config(dd.get("config_path"))
+        disc_diff = MaskedDiscreteDiffusion(
+            vocab.size, vocab.pad_id, vocab.size, dcfg
+        ).to(device)
+        load_model_weights(disc_diff, dd.get("checkpoint_path"), device)
+        disc_diff.eval()
+        t_start = (
+            args.t_start if args.t_start is not None else int(dd.get("t_start", 35))
+        )
+        print(f"[inference] discrete_diff t_start={t_start}")
+
+    os.makedirs(os.path.dirname(cfg.output.results_path) or ".", exist_ok=True)
     if cfg.output.save_purified_opcode_records:
         os.makedirs(cfg.output.purified_records_dir, exist_ok=True)
 
-    samples = paired_samples
-    if args.limit is not None:
-        samples = samples[: args.limit]
-        print(f"[inference] --limit={args.limit} -> {len(samples)}/{len(paired_samples)}")
+    samples = paired[: args.limit] if args.limit else paired
+    if args.limit:
+        print(f"[inference] limit={len(samples)}")
 
     results = []
-    n_gate_used = 0
-
+    n_gate = 0
     with open(cfg.output.results_path, "w") as out_f:
-        for get_clean, get_pert, label, sha256 in tqdm(samples, desc="[inference]"):
+        for gc, gp, lab, sha in tqdm(samples, desc="[inference]"):
             clean_ids = torch.tensor(
-                [vocab.encode(get_clean(), cfg.data.max_seq_len)], device=device
+                [vocab.encode(gc(), cfg.data.max_seq_len)], device=device
             )
-            pred_clean, prob_clean = classify(classifier, clean_ids)
+            pred_c, prob_c = classify(classifier, clean_ids)
 
             pert_ids = torch.tensor(
-                [vocab.encode(get_pert(), cfg.data.max_seq_len)], device=device
+                [vocab.encode(gp(), cfg.data.max_seq_len)], device=device
             )
-            pred_perturbed, prob_perturbed = classify(classifier, pert_ids)
+            pred_p, prob_p = classify(classifier, pert_ids)
 
-            purified_ids = run_purification(
-                method, vae, diffusion, pert_ids, purify_steps
+            # Purify (identity for rs_opcode / base RS vote for rs_escalate_vae)
+            # and classify, in one call.
+            pur_ids, pred_u, prob_u = purify_and_classify(
+                method,
+                classifier,
+                rs_classifier,
+                vae,
+                dae,
+                disc_diff,
+                diffusion,
+                pert_ids,
+                vocab.pad_id,
+                purify_steps,
+                t_start,
+                rs_n,
+                rs_p,
+                escalate_uncertain_max,
+                escalate_conf_threshold,
             )
-            pred_purified, prob_purified = classify(classifier, purified_ids)
 
-            clean_purified_ids = run_purification(
-                method, vae, diffusion, clean_ids, purify_steps
+            # Clean through same pipeline
+            cp_ids, pred_cp, prob_cp = purify_and_classify(
+                method,
+                classifier,
+                rs_classifier,
+                vae,
+                dae,
+                disc_diff,
+                diffusion,
+                clean_ids,
+                vocab.pad_id,
+                purify_steps,
+                t_start,
+                rs_n,
+                rs_p,
+                escalate_uncertain_max,
+                escalate_conf_threshold,
             )
-            pred_clean_purified, prob_clean_purified = classify(
-                classifier, clean_purified_ids
+
+            p_lab = LABELS[pred_p.item()]
+            u_lab = LABELS[pred_u.item()]
+            c_lab = LABELS[pred_c.item()]
+            cp_lab = LABELS[pred_cp.item()]
+            conf_p = prob_p.max().item()
+            conf_u = prob_u.max().item()
+
+            final_lab, src = apply_gates(
+                p_lab,
+                conf_p,
+                u_lab,
+                conf_u,
+                use_gating,
+                gate_conf_threshold,
+                method,
             )
-
-            p_lab = LABELS[pred_perturbed.item()]
-            u_lab = LABELS[pred_purified.item()]
-            c_lab = LABELS[pred_clean.item()]
-            cp_lab = LABELS[pred_clean_purified.item()]
-
-            conf_p = prob_perturbed.max().item()
-            conf_u = prob_purified.max().item()
-
-            # ----- confidence gate -----
-            final_lab, gate_source = apply_confidence_gate(
-                p_lab, conf_p, u_lab, conf_u,
-                use_gate, mal_min_conf, benign_min_conf,
-            )
-            if gate_source == "perturbed_gate":
-                n_gate_used += 1
+            if src not in ("purified", "rs_vote"):
+                n_gate += 1
 
             flipped = p_lab != u_lab
-            flip_dir = f"{p_lab}_to_{u_lab}" if flipped else None
-            flipped_clean = c_lab != cp_lab
-            clean_flip_dir = f"{c_lab}_to_{cp_lab}" if flipped_clean else None
-
             record = {
-                "sha256": sha256,
-                "true_label": LABELS[label],
+                "sha256": sha,
+                "true_label": LABELS[lab],
                 "purification_method": method,
                 "pred_clean": c_lab,
                 "pred_perturbed": p_lab,
                 "pred_purified": u_lab,
-                "pred_final": final_lab,              # after confidence gate
-                "pred_source": gate_source,           # "purified" | "perturbed_gate"
+                "pred_final": final_lab,
+                "pred_source": src,
                 "pred_clean_purified": cp_lab,
-                "conf_clean": prob_clean.max().item(),
+                "conf_clean": prob_c.max().item(),
                 "conf_perturbed": conf_p,
                 "conf_purified": conf_u,
-                "conf_clean_purified": prob_clean_purified.max().item(),
+                "conf_clean_purified": prob_cp.max().item(),
                 "flipped_by_purification": flipped,
-                "flip_direction": flip_dir,
-                "flipped_clean_by_purification": flipped_clean,
-                "clean_flip_direction": clean_flip_dir,
+                "flip_direction": f"{p_lab}_to_{u_lab}" if flipped else None,
+                "flipped_clean_by_purification": c_lab != cp_lab,
+                "clean_flip_direction": f"{c_lab}_to_{cp_lab}" if c_lab != cp_lab else None,
             }
             results.append(record)
             out_f.write(json.dumps(record) + "\n")
 
-            if cfg.output.save_purified_opcode_records:
-                recs = vocab.decode_to_records(purified_ids[0].tolist())
-                with open(
-                    os.path.join(cfg.output.purified_records_dir, f"{sha256}.json"), "w"
-                ) as pf:
-                    json.dump(recs, pf)
+    print(f"[gate] non-default decisions: {n_gate}/{len(results)}")
 
-    print(f"[gate] samples overridden to classifier-only: {n_gate_used}/{len(results)}")
+    mal = [r for r in results if r["true_label"] == "malicious"]
+    ben = [r for r in results if r["true_label"] == "benign"]
 
-    # ---------- Summaries ----------
-    malicious_results = [r for r in results if r["true_label"] == "malicious"]
-    benign_results = [r for r in results if r["true_label"] == "benign"]
+    def rate(s, k, t):
+        return None if not s else sum(1 for r in s if r[k] == t) / len(s)
 
-    def rate(subset, key, target):
-        if not subset:
-            return None
-        return sum(1 for r in subset if r[key] == target) / len(subset)
-
-    def avg_conf(subset, key):
-        if not subset:
-            return None
-        return sum(r[key] for r in subset) / len(subset)
-
-    if malicious_results:
-        n_m = len(malicious_results)
-        n_flipped_m, n_recovered, n_broken = flip_counts_generic(
-            malicious_results, "flipped_by_purification", "flip_direction"
+    if mal:
+        _, n_rec, n_brk = flip_counts_generic(
+            mal, "flipped_by_purification", "flip_direction"
         )
-        n_flipped_clean_m, _, n_broken_clean = flip_counts_generic(
-            malicious_results, "flipped_clean_by_purification", "clean_flip_direction"
+        print_metrics(
+            f"MALICIOUS ({method})",
+            {
+                "n": len(mal),
+                "det_clean": rate(mal, "pred_clean", "malicious"),
+                "det_perturbed": rate(mal, "pred_perturbed", "malicious"),
+                "det_purified": rate(mal, "pred_purified", "malicious"),
+                "det_final": rate(mal, "pred_final", "malicious"),
+                "det_clean_purified": rate(mal, "pred_clean_purified", "malicious"),
+                "n_recovered": n_rec,
+                "n_broken": n_brk,
+            },
         )
-        print_metrics(f"inference summary - MALICIOUS ONLY (purification={method})", {
-            "n_samples": n_m,
-            "detection_rate_clean": rate(malicious_results, "pred_clean", "malicious"),
-            "detection_rate_perturbed_no_purification": rate(malicious_results, "pred_perturbed", "malicious"),
-            "detection_rate_after_purification": rate(malicious_results, "pred_purified", "malicious"),
-            "detection_rate_final_gated": rate(malicious_results, "pred_final", "malicious"),
-            "detection_rate_clean_after_purification_no_attack": rate(malicious_results, "pred_clean_purified", "malicious"),
-            "avg_confidence_purified": avg_conf(malicious_results, "conf_purified"),
-            "n_flipped_by_purification": n_flipped_m,
-            "n_recovered_benign_to_malicious": n_recovered,
-            "n_broken_malicious_to_benign": n_broken,
-            "n_broken_clean_malicious_to_benign_no_attack": n_broken_clean,
-        })
-
-    if benign_results:
-        n_b = len(benign_results)
-        n_flipped_b, n_new_fp, n_fixed_fp = flip_counts_generic(
-            benign_results, "flipped_by_purification", "flip_direction"
+    if ben:
+        _, n_fp, _ = flip_counts_generic(
+            ben, "flipped_by_purification", "flip_direction"
         )
-        print_metrics(f"inference summary - BENIGN ONLY (purification={method})", {
-            "n_samples": n_b,
-            "false_positive_rate_clean": rate(benign_results, "pred_clean", "malicious"),
-            "false_positive_rate_perturbed_no_purification": rate(benign_results, "pred_perturbed", "malicious"),
-            "false_positive_rate_after_purification": rate(benign_results, "pred_purified", "malicious"),
-            "false_positive_rate_final_gated": rate(benign_results, "pred_final", "malicious"),
-            "false_positive_rate_clean_after_purification_no_attack": rate(benign_results, "pred_clean_purified", "malicious"),
-            "n_new_false_positives_from_purification": n_new_fp,
-            "n_false_positives_fixed_by_purification": n_fixed_fp,
-        })
-
+        print_metrics(
+            f"BENIGN ({method})",
+            {
+                "n": len(ben),
+                "fpr_clean": rate(ben, "pred_clean", "malicious"),
+                "fpr_perturbed": rate(ben, "pred_perturbed", "malicious"),
+                "fpr_purified": rate(ben, "pred_purified", "malicious"),
+                "fpr_final": rate(ben, "pred_final", "malicious"),
+                "fpr_clean_purified": rate(ben, "pred_clean_purified", "malicious"),
+                "n_new_fp": n_fp,
+            },
+        )
     n = len(results)
     if n:
-        acc_clean = sum(1 for r in results if r["pred_clean"] == r["true_label"]) / n
-        acc_perturbed = sum(1 for r in results if r["pred_perturbed"] == r["true_label"]) / n
-        acc_purified = sum(1 for r in results if r["pred_purified"] == r["true_label"]) / n
-        acc_final = sum(1 for r in results if r["pred_final"] == r["true_label"]) / n
-        acc_clean_purified = sum(1 for r in results if r["pred_clean_purified"] == r["true_label"]) / n
-
-        print_metrics(f"inference summary - OVERALL (purification={method})", {
-            "n_samples": n,
-            "n_malicious": len(malicious_results),
-            "n_benign": len(benign_results),
-            "accuracy_clean": acc_clean,
-            "accuracy_perturbed_no_purification": acc_perturbed,
-            "accuracy_after_purification": acc_purified,
-            "accuracy_final_gated": acc_final,          # ← main number with gate
-            "accuracy_clean_after_purification_no_attack": acc_clean_purified,
-            "n_gate_overrides": n_gate_used,
-            "results_path": cfg.output.results_path,
-        })
+        print_metrics(
+            f"OVERALL ({method})",
+            {
+                "n": n,
+                "acc_clean": sum(
+                    1 for r in results if r["pred_clean"] == r["true_label"]
+                )
+                / n,
+                "acc_perturbed": sum(
+                    1 for r in results if r["pred_perturbed"] == r["true_label"]
+                )
+                / n,
+                "acc_purified": sum(
+                    1 for r in results if r["pred_purified"] == r["true_label"]
+                )
+                / n,
+                "acc_final": sum(
+                    1 for r in results if r["pred_final"] == r["true_label"]
+                )
+                / n,
+                "acc_clean_purified": sum(
+                    1 for r in results if r["pred_clean_purified"] == r["true_label"]
+                )
+                / n,
+                "n_gate": n_gate,
+                "results": cfg.output.results_path,
+            },
+        )
 
 
 if __name__ == "__main__":

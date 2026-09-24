@@ -1,0 +1,93 @@
+# =============================================================================
+# Opcode DAE -- Denoising Autoencoder (purifier, VAE replacement)
+# Train on CLEAN data only (see notes in train_dae.py about attacked samples)
+# =============================================================================
+data:
+  use_hf_streaming: true
+  cache_max_gb: null
+  shards_in_flight: 5
+  hf_repo_id: HemaTheHema/D-mop
+  hf_manifest_files:
+    - train_manifest.jsonl
+  hf_opcode_categories:
+    - opcode
+  cache_dir: ./hf_cache
+  vocab_path: ./artifacts/opcode_vocab.json
+  max_seq_len: 1000
+  min_seq_len: 3
+  lazy_loading: true
+  train_split: 0.8
+  val_split: 0.1
+  test_split: 0.1
+  split_seed: 42
+
+model:
+  decoder_type: transformer
+  decoder_transformer_nhead: 8
+  decoder_transformer_num_layers: 5
+  decoder_transformer_ffn_dim: 3072
+  decoder_rnn_hidden_size: 512
+  decoder_latent_memory_tokens: 8
+  embedding_dim: 256
+  encoder_cnn_channels: [128, 256, 256]
+  encoder_cnn_kernel_sizes: [3, 5, 7]
+  encoder_dropout: 0.15
+  latent_dim: 256
+  decoder_rnn_num_layers: 2
+  decoder_dropout: 0.1
+
+training:
+  use_amp: true
+  batch_size: 24
+  num_epochs: 100
+  learning_rate: 0.00025
+  weight_decay: 0.00001
+  optimizer: adam
+  lr_scheduler: reduce_on_plateau
+  lr_patience: 4
+  lr_factor: 0.5
+  early_stopping_patience: 15
+  early_stopping_metric: val_token_acc
+  grad_clip_norm: 5.0
+
+  # Stage-1 DAE: no classifier loss (avoids malicious bias seen with guided diffusion)
+  use_classifier_loss: false
+
+  recon_class_weights: [6.0, 1.0]
+
+  # Discrete corruption (primary DAE signal). Applied to CLEAN train sequences only.
+  input_noise_prob: 0.12
+  random_swap_prob: 0.08
+  noise_at_eval: false
+
+  # Optional paired attack->clean auxiliary (OFF by default).
+  # Only enable if you have (attacked, clean) pairs with the SAME sha256 and you
+  # pass them via a paired loader. Leave false for standard clean-only DAE.
+  use_paired_attack_aux: false
+  paired_attack_aux_weight: 0.3
+  paired_attack_aux_every_n_steps: 4
+
+  teacher_forcing_start: 1.0
+  teacher_forcing_min: 0.15
+  teacher_forcing_anneal_epochs: 40
+
+  device: cuda
+  seed: 42
+  num_workers: 2
+  checkpoint_dir: ./checkpoints
+  log_dir: ./logs
+
+  probe_every_n_epochs: 1
+  probe_n_samples: 64
+  diagnostic_every_n_epochs: 5
+  diagnostic_n_samples: 100
+
+logging:
+  log_every_n_steps: 50
+  save_every_n_epochs: 5
+
+classifier:
+  source_dir: /home/ibrahem/projects/D-MOP/cnn_lstm_pipeline/src
+  config_path: ./configs/classifier_config.yaml
+  model_class: classifier_model.CNNLSTMClassifier
+  checkpoint_path: ./checkpoints/classifier/best.pt

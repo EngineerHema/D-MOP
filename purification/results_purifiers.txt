@@ -1,0 +1,61 @@
+Method	acc_purified	acc_final	det_purified	fpr_purified	n_gate	runtime (1k samples)
+rs_opcode (32 votes)	0.834	0.723	0.728	0.023	111	~31 min
+discrete_then_rs (t=45)	0.800	0.732	0.679	0.038	162	~43 min
+vae_then_rs	0.765	0.833	0.925	0.450	159	~59 min
+rs_opcode (48 votes, p=0.3)	0.833	0.719	0.726	0.023	114	~41 min
+(.venv) ibrahem@knights-lab-m2:~/projects/D-MOP/purification$ python inference.py --config configs/inference_config.yaml \
+  --purification-method rs_escalate_vae --limit 1000
+[inference] purification method = rs_escalate_vae
+[gate] use_gating=False conf_threshold=0.9
+[escalate] uncertain_max=0.8 conf_threshold=0.98
+[inference] clean = HF 'normal_test'
+[data] /home/ibrahem/.cache/huggingface/hub/datasets--HemaTheHema--D-mop/snapshots/5ec9be90ad63072f5f65524d9518e1754cb4ff08/test_manifest.jsonl: 19321 manifest entries, reading opcode files...
+[data] loading test_manifest.jsonl: 100%|█████████████████████████████████████████████████████| 19321/19321 [00:24<00:00, 804.48it/s]
+[data] loaded 19321 samples (skipped: 0 missing opcode file, 0 too short, 0 bad label)
+[data] split sizes: train=0 val=0 test=19321
+[inference] perturbed = HF 'BMOP_test2'
+[data] /home/ibrahem/.cache/huggingface/hub/datasets--HemaTheHema--D-mop/snapshots/5ec9be90ad63072f5f65524d9518e1754cb4ff08/test_manifest.jsonl: 19321 manifest entries, reading opcode files...
+[data] loading test_manifest.jsonl: 100%|█████████████████████████████████████████████████████| 19321/19321 [00:23<00:00, 817.33it/s]
+[data] loaded 19321 samples (skipped: 0 missing opcode file, 0 too short, 0 bad label)
+[data] split sizes: train=0 val=0 test=19321
+[inference] paired=19321 missing=0 mismatch=0
+[loaded] ./checkpoints/classifier/best.pt
+[loaded] ./checkpoints/rs_opcode_best.pt
+[inference] RS classifier loaded from ./checkpoints/rs_opcode_best.pt
+[loaded] ./checkpoints/vae_best.pt
+[inference] limit=1000
+[inference]: 100%|███████████████████████████████████████████████████████████████████████████████| 1000/1000 [09:41<00:00,  1.72it/s]
+[gate] non-default decisions: 0/1000
+
+=== MALICIOUS (rs_escalate_vae) ===
+  n                       : 573
+  det_clean               : 0.9634
+  det_perturbed           : 0.1431
+  det_purified            : 0.8761
+  det_final               : 0.8761
+  det_clean_purified      : 0.9703
+  n_recovered             : 421
+  n_broken                : 1
+
+
+=== BENIGN (rs_escalate_vae) ===
+  n                       : 427
+  fpr_clean               : 0.0304
+  fpr_perturbed           : 0.0211
+  fpr_purified            : 0.0422
+  fpr_final               : 0.0422
+  fpr_clean_purified      : 0.0445
+  n_new_fp                : 9
+
+
+=== OVERALL (rs_escalate_vae) ===
+  n                       : 1000
+  acc_clean               : 0.9660
+  acc_perturbed           : 0.5000
+  acc_purified            : 0.9110
+  acc_final               : 0.9110
+  acc_clean_purified      : 0.9640
+  n_gate                  : 0
+  results                 : ./logs/inference_results.jsonl
+
+(.venv) ibrahem@knights-lab-m2:~/projects/D-MOP/purification$ 

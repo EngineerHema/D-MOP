@@ -1,5 +1,7 @@
-# ignore entirely
-logs/
+# Ignore contents of logs, but keep .jsonl files
+logs/*
+!logs/*.jsonl
+
 hf_cache/
 
 # checkpoints/: ignore everything except files ending in _best.pt

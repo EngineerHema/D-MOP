@@ -1,18 +1,18 @@
+# =============================================================================
+# Inference — VAE / DAE / discrete_diff / randomized smoothing (RS)
+# =============================================================================
 data:
   use_hf_streaming: true
   hf_repo_id: "HemaTheHema/D-mop"
   hf_manifest_files:
     - test_manifest.jsonl
   clean_hf_category: normal_test
-
   manifest_paths:
     - /home/ibrahem/.cache/huggingface/hub/datasets--HemaTheHema--D-mop/snapshots/5ec9be90ad63072f5f65524d9518e1754cb4ff08/test_manifest.jsonl
 
-  # Leave null for BMOP (HF). Uncomment one line for local attacks:
-  # perturbed_opcode_dir: ./black_box_attacked_datasets/GA_test
+  # Local black-box (uncomment one):
+  #perturbed_opcode_dir: ./black_box_attacked_datasets/static_rl_test
   # perturbed_opcode_dir: ./black_box_attacked_datasets/RL_test
-  # perturbed_opcode_dir: ./black_box_attacked_datasets/random_swap_test
-
   perturbed_hf_category: BMOP_test2
 
   cache_dir: ./hf_cache
@@ -31,20 +31,52 @@ vae:
   config_path: ./configs/vae_config.yaml
   checkpoint_path: ./checkpoints/vae_best.pt
 
+dae:
+  config_path: ./configs/dae_config.yaml
+  checkpoint_path: ./checkpoints/dae_best.pt
+
 diffusion:
   config_path: ./configs/diffusion_config.yaml
   checkpoint_path: ./checkpoints/diffusion_best.pt
-  purify_steps: 40
+  purify_steps: 100
+
+discrete_diff:
+  config_path: ./configs/discrete_diff_config.yaml
+  checkpoint_path: ./checkpoints/discrete_diff_best.pt
+  t_start: 45
+
+# Opcode randomized ablation smoothing (Gibert-style)
+rs_opcode:
+  checkpoint_path: ./checkpoints/rs_opcode_best.pt
+  n_votes: 32
+  ablation_prob: 0.25
 
 purification:
-  method: vae_only
+  # vae_only | vae_diffusion | dae_only | discrete_diff
+  # rs_opcode | discrete_then_rs | vae_then_rs | rs_escalate_vae
+  method: rs_escalate_vae
 
-  # Confidence gate: choose purified vs classifier-only per sample
-  use_confidence_gate: true
-  # Accept purified "malicious" only if confidence >= this
-  gate_purified_mal_min_conf: 0.90
-  # Keep original benign only if its confidence >= this
-  gate_perturbed_benign_min_conf: 0.95
+  # Gate: trust the plain classifier's own prediction on the perturbed
+  # input directly whenever its confidence >= gate_conf_threshold; only
+  # fall back to the purifier/RS-vote prediction when the classifier
+  # itself is not confident.
+  #
+  # WARNING: under an evasion attack, high classifier confidence on the
+  # perturbed input is exactly what the attacker optimizes for — it does
+  # NOT mean the prediction is correct. Testing showed this gate makes
+  # accuracy worse (det_final < det_purified every time), so it defaults
+  # to OFF. Only set use_gating: true if you've verified it helps on your
+  # own attack set. (Equivalent CLI: --disable-gating.)
+  use_gating: false
+  gate_conf_threshold: 0.9
+
+  # rs_escalate_vae only: cascade RS -> (conditionally) VAE+RS.
+  # Base RS vote on the raw input runs first. Only when it says "benign"
+  # with confidence below escalate_uncertain_max do we pay for a VAE
+  # purification + RS re-vote; that second opinion overrides to
+  # "malicious" only if its own confidence is >= escalate_conf_threshold.
+  escalate_uncertain_max: 0.80
+  escalate_conf_threshold: 0.98
 
 perturbation:
   method: random_swap

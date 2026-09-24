@@ -1,0 +1,170 @@
+(.venv) ibrahem@knights-lab-m2:~/projects/D-MOP/purification$ python inference.py --config configs/inference_config.yaml \
+  --purification-method discrete_diff --t-start 25 --limit 500
+[inference] purification method = discrete_diff
+[gate] conf=True recon=True max_change=0.05
+[inference] clean = HF 'normal_test'
+[data] /home/ibrahem/.cache/huggingface/hub/datasets--HemaTheHema--D-mop/snapshots/5ec9be90ad63072f5f65524d9518e1754cb4ff08/test_manifest.jsonl: 19321 manifest entries, reading opcode files...
+[data] loading test_manifest.jsonl: 100%|█████████████████████████████████████████████████████| 19321/19321 [00:23<00:00, 825.87it/s]
+[data] loaded 19321 samples (skipped: 0 missing opcode file, 0 too short, 0 bad label)
+[data] split sizes: train=0 val=0 test=19321
+[inference] perturbed = HF 'BMOP_test2'
+[data] /home/ibrahem/.cache/huggingface/hub/datasets--HemaTheHema--D-mop/snapshots/5ec9be90ad63072f5f65524d9518e1754cb4ff08/test_manifest.jsonl: 19321 manifest entries, reading opcode files...
+[data] loading test_manifest.jsonl: 100%|█████████████████████████████████████████████████████| 19321/19321 [00:23<00:00, 824.13it/s]
+[data] loaded 19321 samples (skipped: 0 missing opcode file, 0 too short, 0 bad label)
+[data] split sizes: train=0 val=0 test=19321
+[inference] paired=19321 missing=0 mismatch=0
+[loaded] ./checkpoints/classifier/best.pt
+/home/ibrahem/projects/D-MOP/purification/models_discrete_diff.py:51: UserWarning: enable_nested_tensor is True, but self.use_nested_tensor is False because encoder_layer.norm_first was True
+  self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers)
+[loaded] ./checkpoints/discrete_diff_best.pt
+[inference] discrete_diff t_start=25 ckpt=./checkpoints/discrete_diff_best.pt
+[inference] limit=500
+[inference]: 100%|█████████████████████████████████████████████████████████████████████████████████| 500/500 [01:23<00:00,  6.00it/s]
+[gate] non-purified decisions: 115/500
+
+=== MALICIOUS (discrete_diff) ===
+  n                       : 285
+  det_clean               : 0.9509
+  det_perturbed           : 0.1404
+  det_purified            : 0.6351
+  det_final               : 0.6035
+  det_clean_purified      : 0.9298
+  n_recovered             : 148
+  n_broken                : 7
+
+
+=== BENIGN (discrete_diff) ===
+  n                       : 215
+  fpr_clean               : 0.0279
+  fpr_perturbed           : 0.0233
+  fpr_purified            : 0.0419
+  fpr_final               : 0.0326
+  fpr_clean_purified      : 0.0233
+  n_new_fp                : 4
+
+
+=== OVERALL (discrete_diff) ===
+  n                       : 500
+  acc_clean               : 0.9600
+  acc_perturbed           : 0.5000
+  acc_purified            : 0.7740
+  acc_final               : 0.7600
+  acc_clean_purified      : 0.9500
+  n_gate                  : 115
+  results                 : ./logs/inference_results.jsonl
+
+(.venv) ibrahem@knights-lab-m2:~/projects/D-MOP/purification$ 
+python inference.py --config configs/inference_config.yaml   --purification-method discrete_diff --t-start 45 --limit 500
+[inference] purification method = discrete_diff
+[gate] conf=True recon=True max_change=0.05
+[inference] clean = HF 'normal_test'
+[data] /home/ibrahem/.cache/huggingface/hub/datasets--HemaTheHema--D-mop/snapshots/5ec9be90ad63072f5f65524d9518e1754cb4ff08/test_manifest.jsonl: 19321 manifest entries, reading opcode files...
+[data] loading test_manifest.jsonl: 100%|█████████████████████████████████████████████████████| 19321/19321 [00:23<00:00, 830.49it/s]
+[data] loaded 19321 samples (skipped: 0 missing opcode file, 0 too short, 0 bad label)
+[data] split sizes: train=0 val=0 test=19321
+[inference] perturbed = HF 'BMOP_test2'
+[data] /home/ibrahem/.cache/huggingface/hub/datasets--HemaTheHema--D-mop/snapshots/5ec9be90ad63072f5f65524d9518e1754cb4ff08/test_manifest.jsonl: 19321 manifest entries, reading opcode files...
+[data] loading test_manifest.jsonl: 100%|█████████████████████████████████████████████████████| 19321/19321 [00:23<00:00, 839.50it/s]
+[data] loaded 19321 samples (skipped: 0 missing opcode file, 0 too short, 0 bad label)
+[data] split sizes: train=0 val=0 test=19321
+[inference] paired=19321 missing=0 mismatch=0
+[loaded] ./checkpoints/classifier/best.pt
+/home/ibrahem/projects/D-MOP/purification/models_discrete_diff.py:51: UserWarning: enable_nested_tensor is True, but self.use_nested_tensor is False because encoder_layer.norm_first was True
+  self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers)
+[loaded] ./checkpoints/discrete_diff_best.pt
+[inference] discrete_diff t_start=45 ckpt=./checkpoints/discrete_diff_best.pt
+[inference] limit=500
+[inference]: 100%|█████████████████████████████████████████████████████████████████████████████████| 500/500 [02:16<00:00,  3.66it/s]
+[gate] non-purified decisions: 50/500
+
+=== MALICIOUS (discrete_diff) ===
+  n                       : 285
+  det_clean               : 0.9509
+  det_perturbed           : 0.1404
+  det_purified            : 0.6456
+  det_final               : 0.6281
+  det_clean_purified      : 0.8912
+  n_recovered             : 152
+  n_broken                : 8
+
+
+=== BENIGN (discrete_diff) ===
+  n                       : 215
+  fpr_clean               : 0.0279
+  fpr_perturbed           : 0.0233
+  fpr_purified            : 0.0419
+  fpr_final               : 0.0279
+  fpr_clean_purified      : 0.0326
+  n_new_fp                : 5
+
+
+=== OVERALL (discrete_diff) ===
+  n                       : 500
+  acc_clean               : 0.9600
+  acc_perturbed           : 0.5000
+  acc_purified            : 0.7800
+  acc_final               : 0.7760
+  acc_clean_purified      : 0.9240
+  n_gate                  : 50
+  results                 : ./logs/inference_results.jsonl
+
+(.venv) ibrahem@knights-lab-m2:~/projects/D-MOP/purification$ 
+(.venv) ibrahem@knights-lab-m2:~/projects/D-MOP/purification$ python inference.py --config configs/inference_config.yaml   --purification-method discrete_diff --t-start 15 --limit 500
+[inference] purification method = discrete_diff
+[gate] conf=True recon=True max_change=0.05
+[inference] clean = HF 'normal_test'
+[data] /home/ibrahem/.cache/huggingface/hub/datasets--HemaTheHema--D-mop/snapshots/5ec9be90ad63072f5f65524d9518e1754cb4ff08/test_manifest.jsonl: 19321 manifest entries, reading opcode files...
+[data] loading test_manifest.jsonl: 100%|█████████████████████████████████████████████████████| 19321/19321 [00:23<00:00, 827.36it/s]
+[data] loaded 19321 samples (skipped: 0 missing opcode file, 0 too short, 0 bad label)
+[data] split sizes: train=0 val=0 test=19321
+[inference] perturbed = HF 'BMOP_test2'
+[data] /home/ibrahem/.cache/huggingface/hub/datasets--HemaTheHema--D-mop/snapshots/5ec9be90ad63072f5f65524d9518e1754cb4ff08/test_manifest.jsonl: 19321 manifest entries, reading opcode files...
+[data] loading test_manifest.jsonl: 100%|█████████████████████████████████████████████████████| 19321/19321 [00:22<00:00, 840.08it/s]
+[data] loaded 19321 samples (skipped: 0 missing opcode file, 0 too short, 0 bad label)
+[data] split sizes: train=0 val=0 test=19321
+[inference] paired=19321 missing=0 mismatch=0
+[loaded] ./checkpoints/classifier/best.pt
+/home/ibrahem/projects/D-MOP/purification/models_discrete_diff.py:51: UserWarning: enable_nested_tensor is True, but self.use_nested_tensor is False because encoder_layer.norm_first was True
+  self.encoder = nn.TransformerEncoder(layer, num_layers=num_layers)
+[loaded] ./checkpoints/discrete_diff_best.pt
+[inference] discrete_diff t_start=15 ckpt=./checkpoints/discrete_diff_best.pt
+[inference] limit=500
+[inference]: 100%|█████████████████████████████████████████████████████████████████████████████████| 500/500 [00:56<00:00,  8.84it/s]
+[gate] non-purified decisions: 202/500
+
+=== MALICIOUS (discrete_diff) ===
+  n                       : 285
+  det_clean               : 0.9509
+  det_perturbed           : 0.1404
+  det_purified            : 0.5965
+  det_final               : 0.5614
+  det_clean_purified      : 0.9298
+  n_recovered             : 136
+  n_broken                : 6
+
+
+=== BENIGN (discrete_diff) ===
+  n                       : 215
+  fpr_clean               : 0.0279
+  fpr_perturbed           : 0.0233
+  fpr_purified            : 0.0279
+  fpr_final               : 0.0279
+  fpr_clean_purified      : 0.0326
+  n_new_fp                : 1
+
+
+=== OVERALL (discrete_diff) ===
+  n                       : 500
+  acc_clean               : 0.9600
+  acc_perturbed           : 0.5000
+  acc_purified            : 0.7580
+  acc_final               : 0.7380
+  acc_clean_purified      : 0.9460
+  n_gate                  : 202
+  results                 : ./logs/inference_results.jsonl
+
+(.venv) ibrahem@knights-lab-m2:~/projects/D-MOP/purification$ 
+t_start,Mal purified,Mal final,Benign FPR final,Clean overall,Gates
+15,0.597,0.561,0.028,0.946,202
+25,0.635,0.604,0.033,0.950,115
+45,0.646,0.628,0.028,0.924,50

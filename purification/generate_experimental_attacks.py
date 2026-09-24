@@ -8,6 +8,9 @@ Examples (same parent idea as BMOP_test2):
   ./black_box_attacked_datasets/GA_test/...
   ./black_box_attacked_datasets/RL_test/...
   ./black_box_attacked_datasets/random_swap_test/...
+  ./black_box_attacked_datasets/static_test/...
+  ./black_box_attacked_datasets/static_ga_test/...
+  ./black_box_attacked_datasets/static_rl_test/...
 
 Then in inference config only change the name:
   perturbed_opcode_dir: ./black_box_attacked_datasets/GA_test
@@ -18,6 +21,17 @@ Usage:
   python -u generate_experimental_attacks.py --config configs/inference_config.yaml --attack rl --category RL_test --data-root ./black_box_attacked_datasets --limit 100
 
   python -u generate_experimental_attacks.py --config configs/inference_config.yaml --attack random_swap --category random_swap_test --data-root ./black_box_attacked_datasets --limit 200
+
+  # Static transforms only (junk insertion, dead-code blocks, mnemonic
+  # substitution, local reordering) — no classifier queries needed to
+  # generate, only to report attack_success and filter only-correct-clean.
+  python -u generate_experimental_attacks.py --config configs/inference_config.yaml --attack static --static-intensity medium --category static_test --data-root ./black_box_attacked_datasets --limit 200
+
+  # Static transforms first, then a GA/RL search on top of the obfuscated
+  # starting point instead of the raw clean sequence.
+  python -u generate_experimental_attacks.py --config configs/inference_config.yaml --attack static_ga --static-intensity light --category static_ga_test --data-root ./black_box_attacked_datasets --limit 100
+
+  python -u generate_experimental_attacks.py --config configs/inference_config.yaml --attack static_rl --static-intensity light --category static_rl_test --data-root ./black_box_attacked_datasets --limit 100
 """
 
 from __future__ import annotations
@@ -35,15 +49,27 @@ from data import Vocab, perturb_sequence, build_datasets
 from inference import build_classifier, build_side_data_cfg, classify, get_raw_rows
 from black_box_attacks.ga_attack import genetic_attack
 from black_box_attacks.rl_attack import rl_attack
+from black_box_attacks.static_transforms import (
+    build_equiv_table,
+    build_junk_pool,
+    static_obfuscate,
+)
 
-VALID_ATTACKS = ("random_swap", "ga", "rl")
+VALID_ATTACKS = ("random_swap", "ga", "rl", "static", "static_ga", "static_rl")
 
 # default category names (like BMOP_test2)
 DEFAULT_CATEGORY = {
     "ga": "GA_test",
     "rl": "RL_test",
     "random_swap": "random_swap_test",
+    "static": "static_test",
+    "static_ga": "static_ga_test",
+    "static_rl": "static_rl_test",
 }
+
+# attacks that need a classifier just to build the perturbation (GA/RL search
+# score against it as they go, not only to report attack_success afterward)
+NEEDS_CLASSIFIER_TO_GENERATE = ("ga", "rl", "static_ga", "static_rl")
 
 
 def force_test_split(data_cfg):
@@ -89,7 +115,8 @@ def main():
     parser.add_argument(
         "--category",
         default=None,
-        help="Folder name under data-root (default: GA_test / RL_test / random_swap_test)",
+        help="Folder name under data-root (default: GA_test / RL_test / "
+        "random_swap_test / static_test / static_ga_test / static_rl_test)",
     )
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--seed", type=int, default=42)
@@ -97,6 +124,23 @@ def main():
     parser.add_argument("--ga-gen", type=int, default=25)
     parser.add_argument("--rl-steps", type=int, default=30)
     parser.add_argument("--n-swaps", type=int, default=10)
+
+    # static-transform knobs (used by static / static_ga / static_rl)
+    parser.add_argument(
+        "--static-intensity",
+        choices=["light", "medium", "heavy"],
+        default="medium",
+        help="preset bundle of static-transform strengths; individual "
+        "--static-* flags below override the preset if given",
+    )
+    parser.add_argument("--static-n-junk", type=int, default=None)
+    parser.add_argument("--static-n-dead-blocks", type=int, default=None)
+    parser.add_argument("--static-dead-block-min", type=int, default=2)
+    parser.add_argument("--static-dead-block-max", type=int, default=5)
+    parser.add_argument("--static-sub-prob", type=float, default=None)
+    parser.add_argument("--static-reorder-window", type=int, default=None)
+    parser.add_argument("--static-reorder-swaps", type=int, default=None)
+
     parser.add_argument("--only-correct-clean", action="store_true", default=True)
     parser.add_argument(
         "--no-only-correct-clean", action="store_false", dest="only_correct_clean"
@@ -119,6 +163,8 @@ def main():
     print(f"  category   : {category}")
     print(f"  output     : {out_dir}")
     print(f"  limit      : {args.limit}")
+    if attack in ("static", "static_ga", "static_rl"):
+        print(f"  intensity  : {args.static_intensity}")
     print("=" * 70)
 
     vocab = Vocab(cfg.data.vocab_path)
@@ -147,8 +193,30 @@ def main():
     print(f"[data] processing {len(clean_rows)} samples")
 
     classifier = None
-    if attack in ("ga", "rl") or args.only_correct_clean:
+    if attack in NEEDS_CLASSIFIER_TO_GENERATE or args.only_correct_clean:
         classifier = build_classifier(cfg, vocab, device)
+
+    # Build the junk pool / equivalence table once from the vocab (they don't
+    # depend on the sample) if this run uses static transforms at all.
+    junk_pool = equiv_table = None
+    if attack in ("static", "static_ga", "static_rl"):
+        junk_pool = build_junk_pool(vocab)
+        equiv_table = build_equiv_table(vocab)
+        print(
+            f"[static] junk_pool size={len(junk_pool)} "
+            f"equiv_table entries={len(equiv_table)}"
+        )
+        static_kwargs = dict(
+            intensity=args.static_intensity,
+            n_junk=args.static_n_junk,
+            n_dead_blocks=args.static_n_dead_blocks,
+            dead_block_len_range=(args.static_dead_block_min, args.static_dead_block_max),
+            sub_prob=args.static_sub_prob,
+            reorder_window=args.static_reorder_window,
+            reorder_swaps=args.static_reorder_swaps,
+            junk_pool=junk_pool,
+            equiv_table=equiv_table,
+        )
 
     rng = random.Random(args.seed)
     n_saved = n_skipped = n_success = 0
@@ -172,10 +240,25 @@ def main():
             pert_ids = torch.tensor(
                 [vocab.encode(pert_mn, cfg.data.max_seq_len)], device=device
             )
-        elif attack == "ga":
+
+        elif attack == "static":
+            pert_mn = static_obfuscate(mnemonics, vocab, rng, **static_kwargs)
+            records = [{"mnemonic": m} for m in pert_mn]
+            pert_ids = torch.tensor(
+                [vocab.encode(pert_mn, cfg.data.max_seq_len)], device=device
+            )
+
+        elif attack in ("ga", "static_ga"):
+            if attack == "static_ga":
+                start_mn = static_obfuscate(mnemonics, vocab, rng, **static_kwargs)
+                start_ids = torch.tensor(
+                    [vocab.encode(start_mn, cfg.data.max_seq_len)], device=device
+                )[0]
+            else:
+                start_ids = clean_ids[0]
             adv, _ = genetic_attack(
                 classifier,
-                clean_ids[0],
+                start_ids,
                 int(label),
                 vocab.pad_id,
                 vocab.unk_id,
@@ -187,10 +270,18 @@ def main():
             )
             pert_ids = adv.view(1, -1)
             records = ids_to_records(pert_ids[0], vocab)
-        else:
+
+        else:  # "rl" or "static_rl"
+            if attack == "static_rl":
+                start_mn = static_obfuscate(mnemonics, vocab, rng, **static_kwargs)
+                start_ids = torch.tensor(
+                    [vocab.encode(start_mn, cfg.data.max_seq_len)], device=device
+                )[0]
+            else:
+                start_ids = clean_ids[0]
             adv, _ = rl_attack(
                 classifier,
-                clean_ids[0],
+                start_ids,
                 int(label),
                 vocab.pad_id,
                 vocab.unk_id,
