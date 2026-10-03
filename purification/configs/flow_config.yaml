@@ -1,0 +1,43 @@
+data:
+  use_hf_streaming: true
+  hf_repo_id: HemaTheHema/D-mop
+  hf_manifest_files:
+    - train_manifest.jsonl
+  hf_opcode_categories:
+    - opcode
+  cache_dir: ./hf_cache
+  vocab_path: ./artifacts/opcode_vocab.json
+  max_seq_len: 1000
+  min_seq_len: 3
+  lazy_loading: true
+  train_split: 0.8
+  val_split: 0.1
+  test_split: 0.1
+  split_seed: 42
+
+model:
+  d_model: 256
+  hidden: 512
+  n_layers: 4
+
+training:
+  batch_size: 16
+  max_train_batches: 1500
+  max_val_batches: 40
+  num_epochs: 50
+  learning_rate: 0.0003
+  weight_decay: 0.0
+  device: cuda
+  seed: 42
+  num_workers: 4
+  checkpoint_dir: ./checkpoints
+  log_dir: ./logs
+  early_stopping_patience: 10
+  grad_clip_norm: 1.0
+
+purify:
+  n_steps: 20
+  noise_scale: 0.5
+
+logging:
+  save_every_n_epochs: 5

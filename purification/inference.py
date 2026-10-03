@@ -396,6 +396,73 @@ def force_test_split(data_cfg):
             setattr(data_cfg, key, value)
     return data_cfg
 
+    
+def load_paired_samples(cfg, limit=None, seed=42):
+    """
+    Same clean/perturbed pairing as main().
+    Returns list of dicts:
+      sha256, true_label (int 0/1), clean_mnemonics (callable or list),
+      pert_mnemonics (callable or list)
+    Used by recon_similarity.py / external scripts.
+    """
+    import random
+
+    use_hf = bool(cfg.data.get("use_hf_streaming", False))
+    pert_dir = cfg.data.get("perturbed_opcode_dir", None)
+
+    if use_hf:
+        clean_cat = cfg.data.get("clean_hf_category")
+        if not clean_cat:
+            raise ValueError("need clean_hf_category")
+        clean_cfg = force_test_split(
+            build_side_data_cfg(cfg.data, True, hf_category=clean_cat)
+        )
+    else:
+        clean_dir = cfg.data.get("clean_opcode_dir") or (
+            cfg.data.opcode_dirs[0] if cfg.data.get("opcode_dirs") else None
+        )
+        clean_cfg = force_test_split(
+            build_side_data_cfg(cfg.data, False, local_dir=clean_dir)
+        )
+    clean_rows = get_raw_rows(build_datasets(clean_cfg)[0]["test"])
+
+    if pert_dir:
+        pert_cfg = force_test_split(
+            build_side_data_cfg(cfg.data, False, local_dir=pert_dir)
+        )
+    else:
+        if not use_hf:
+            raise ValueError("No perturbed source")
+        pcat = cfg.data.get("perturbed_hf_category")
+        if not pcat:
+            raise ValueError("need perturbed_hf_category")
+        pert_cfg = force_test_split(
+            build_side_data_cfg(cfg.data, True, hf_category=pcat)
+        )
+    pert_rows = get_raw_rows(build_datasets(pert_cfg)[0]["test"])
+
+    by_sha = {sha: (lab, g) for lab, sha, g in pert_rows}
+    paired = []
+    for lab, sha, gc in clean_rows:
+        m = by_sha.get(sha)
+        if m is None:
+            continue
+        pl, gp = m
+        if pl != lab:
+            continue
+        paired.append(
+            {
+                "sha256": sha,
+                "true_label": lab,
+                "clean_get": gc,
+                "pert_get": gp,
+            }
+        )
+    rng = random.Random(seed)
+    rng.shuffle(paired)
+    if limit is not None:
+        paired = paired[: int(limit)]
+    return paired
 
 def main():
     parser = argparse.ArgumentParser()

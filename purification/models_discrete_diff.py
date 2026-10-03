@@ -171,3 +171,50 @@ class MaskedDiscreteDiffusion(nn.Module):
         out = torch.where(mask & ~pad_mask, pred, x)
         out = torch.where(pad_mask, torch.full_like(out, self.pad_id), out)
         return out
+
+    @torch.no_grad()
+    def purify_localized(
+        self,
+        x: torch.Tensor,
+        position_mask: torch.Tensor,
+        t_start: int,
+        min_steps: int = 10,
+    ):
+        """
+        Option B — localized discrete purification.
+
+        Only positions where position_mask is True may be rewritten.
+        All other non-pad tokens are clamped to the observed input for the
+        entire reverse process (never masked, never overwritten).
+
+        position_mask: (B, T) bool, True = allow purify at that index.
+        """
+        self.eval()
+        B, T = x.shape
+        device = x.device
+        t_start = int(max(min_steps, min(t_start, self.num_timesteps - 1)))
+
+        pad_mask = x == self.pad_id
+        # Eligible to mask = suspicious & non-pad
+        eligible = position_mask.bool() & ~pad_mask
+
+        # Forward: mask only eligible positions (ignore global ratio for non-eligible)
+        x_t = x.clone()
+        x_t[eligible] = self.mask_id
+
+        for step in range(t_start, -1, -1):
+            t_step = torch.full((B,), step, device=device, dtype=torch.long)
+            logits = self.forward(x_t, t_step, key_padding_mask=pad_mask)
+            pred = logits.argmax(dim=-1)
+            currently_masked = x_t == self.mask_id
+            # Only fill positions we intentionally masked (eligible)
+            fill = currently_masked & eligible
+            x_t = torch.where(fill, pred, x_t)
+            # Hard clamp: non-eligible always stay as original x
+            x_t = torch.where(eligible | pad_mask, x_t, x)
+            x_t = torch.where(pad_mask, torch.full_like(x_t, self.pad_id), x_t)
+
+        x_t = torch.where(pad_mask, torch.full_like(x_t, self.pad_id), x_t)
+        # Final clamp outside mask
+        x_t = torch.where(eligible | pad_mask, x_t, x)
+        return x_t
